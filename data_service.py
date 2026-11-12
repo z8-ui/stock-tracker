@@ -1931,37 +1931,76 @@ def _industry_pe_memory_fallback(stock_code):
     return out
 
 
-def get_industry_pe(stock_code, refresh=False):
-    """动态获取行业平均 PE（东财三步链，S3-5A 已迁入 Provider）
+def _industry_pe_trace_init(trace, stock_code):
+    """请求级状态对象的初值（只有调用方传 trace 时才有）。"""
+    trace.clear()
+    trace.update({
+        "stock_code": stock_code,
+        "fetch_status": "not_attempted",
+        "failed_step": None,
+        "field": None,
+        "http_status": None,
+        "error_type": None,
+        "served_from": "none",
+        "freshness": "unknown",
+        "fetched_at": None,
+        "is_static": False,
+        "cache_rejected": False,
+        "reason": "",
+        "bk_code": None,
+        "industry": None,
+        "pe": None,
+    })
+
+
+def _industry_pe_fetch_status(records):
+    """从"本线程"的 Provider 记录里取最近一次上游状态。
+
+    records 里带线程 id：后台 SWR 的记录不属于本次请求，
+    这样"后台先完成"也不会把前台改成 success（S3-4B 的坑）。
+    """
+    mine = [r for r in records if r[0] == threading.get_ident()]
+    if not mine:
+        return None, None
+    return mine[-1][1].get("status"), mine[-1][1]
+
+
+def get_industry_pe(stock_code, refresh=False, trace=None):
+    """动态获取行业平均 PE（东财三步链，S3-5A 迁入 Provider）
 
     三步链实现见 services/data/providers/eastmoney_industry_pe.py：
       第 1 步 push2.eastmoney.com/api/qt/stock/get       secid + f57,f127 → 行业名
       第 2 步 searchapi.eastmoney.com/api/suggest/get    input=行业名 type=14 → BK 板块
       第 3 步 push2.eastmoney.com/api/qt/ulist.np/get    secids=90.BKxxxx → f9/100 = PE
 
-    本函数只剩三件事：调 Provider、沿用原 3600 s 缓存键、失败降级静态表。
-    每一步失败原因（step / reason / field / http_status）在 ProviderResult.error；
-    最近一次结果另存 _INDUSTRY_PE_LAST_DIAG，**仅供排查**，不是请求级状态源。
+    本函数只做三件事：调 Provider、沿用原 3600 s 缓存键、失败降级静态表。
 
-    缓存分三层看待（r2）：
-      1. 进 _cached_get 之前先检查内存：非法内存直接摘掉，**不让它成为 SWR 的旧值**，
-         这样"过期坏内存"不会既触发后台刷新、又触发同步重抓（一次业务调用最多一次上游）。
-      2. 返回值的来源由 trace[served] 决定：来自内存/文件且不合格 → 只淘汰那一层。
-      3. 淘汰后：有合法内存就安全回退（保留原始 _asof、标 _stale）；没有才做一次有界重抓。
-
-    失败降级到 INDUSTRY_PE_MAP 静态表；**表里没有就是 None**（不再默认 25 倍）。
-    返回值带 source/source_label/is_static，页面必须把静态值标成"参考值"。
+    `trace`（可选 dict）是 **本次请求自己的状态**（S3-5B），返回前写好：
+      fetch_status  success / empty / failed / not_attempted
+      served_from   network / memory / file / memory_fallback / file_fallback / static_map / none
+      freshness     fresh / stale / unknown
+      fetched_at    实际返回的动态数据原始抓取时间（epoch）；静态/无数据为 None
+      failed_step / field / http_status / error_type  上游失败定位（仅本次）
+      is_static / cache_rejected / reason / bk_code / industry / pe
+    不传 trace 时行为与 S3-5A 完全一致（模块级诊断照旧，仅排查用）。
     """
     global _INDUSTRY_PE_LAST_DIAG
+    if trace is not None:
+        _industry_pe_trace_init(trace, stock_code)
     # 每次业务调用从空开始：诊断只描述"这一次"，不继承上一次的 problem/layer
     _INDUSTRY_PE_LAST_DIAG = {}
     key = f"industry_pe_{stock_code}"
     attempts = {"n": 0}          # 本次业务调用里真正打到 Provider 的次数（有界证明）
+    records = []                 # [(thread_id, {status,error})]：区分前台/后台 SWR
 
     def fetch():
         global _INDUSTRY_PE_LAST_DIAG
         attempts["n"] += 1
         res = _providers.call("eastmoney_industry_pe", stock_code)
+        records.append((threading.get_ident(), {
+            "status": res.status, "error": res.error,
+            "elapsed_ms": round(res.elapsed_ms or 0.0, 1),
+        }))
         prev = _INDUSTRY_PE_LAST_DIAG or {}
         diag = {
             "stock_code": stock_code,
@@ -2001,6 +2040,10 @@ def get_industry_pe(stock_code, refresh=False):
 
     # ① 进缓存层之前：非法/可疑内存必须先摘掉，避免 SWR 拿坏值当"旧数据"
     mem_entry = _IN_MEMORY_CACHE.get(key)
+    prev_memory = mem_entry.get("data") if isinstance(mem_entry, dict) else None
+    if not _industry_pe_cache_ok(prev_memory):
+        prev_memory = None
+    mem_problem = ""
     if isinstance(mem_entry, dict):
         mem_problem = _industry_pe_cache_problem(mem_entry.get("data"))
         if mem_problem:
@@ -2014,11 +2057,11 @@ def get_industry_pe(stock_code, refresh=False):
                 "at": time.time(),
             }
 
-    trace = {}
+    cache_trace = {}
     result = _cached_get(key, fetch, validate_fn=_industry_pe_cache_ok,
-                         source="eastmoney", ttl=3600, force=refresh, trace=trace)
+                         source="eastmoney", ttl=3600, force=refresh, trace=cache_trace)
     problem = _industry_pe_cache_problem(result)
-    served = trace.get("served")
+    served = cache_trace.get("served")
 
     if problem and problem != "absent":
         # ② 只淘汰实际返回的那一层；网络刚抓到的值不删缓存（问题在解析，不在缓存）
@@ -2042,52 +2085,149 @@ def get_industry_pe(stock_code, refresh=False):
             fallback = _industry_pe_memory_fallback(stock_code)
             if fallback:
                 _INDUSTRY_PE_LAST_DIAG["fallback"] = "memory"
-                return fallback
-            # 只有"这次还没打过上游"时才允许一次有界重抓；否则会变成双请求
-            result = None if (refresh or attempts["n"] > 0) else _cached_get(
-                key, fetch, validate_fn=_industry_pe_cache_ok,
-                source="eastmoney", ttl=3600, force=True)
-            if _industry_pe_cache_problem(result):
-                result = None
+                result = fallback
+                served = "memory_fallback"
+            else:
+                # 只有"这次还没打过上游"时才允许一次有界重抓；否则会变成双请求
+                result = None if (refresh or attempts["n"] > 0) else _cached_get(
+                    key, fetch, validate_fn=_industry_pe_cache_ok,
+                    source="eastmoney", ttl=3600, force=True, trace=cache_trace)
+                if _industry_pe_cache_problem(result):
+                    result = None
+                else:
+                    served = cache_trace.get("served") or "network"
         elif layer == "memory":
             # 内存坏了：已摘除；本次若已经打过上游（refresh / 同步重抓），不再二次请求
             if refresh or attempts["n"] > 0:
                 result = _industry_pe_memory_fallback(stock_code)
+                served = "memory_fallback" if result else "none"
             else:
                 result = _cached_get(key, fetch, validate_fn=_industry_pe_cache_ok,
-                                     source="eastmoney", ttl=3600, force=True)
+                                     source="eastmoney", ttl=3600, force=True, trace=cache_trace)
                 if _industry_pe_cache_problem(result):
-                    result = _industry_pe_memory_fallback(stock_code)
+                    fallback = _industry_pe_memory_fallback(stock_code)
+                    result = fallback
+                    served = "memory_fallback" if fallback else "none"
+                else:
+                    served = cache_trace.get("served") or "network"
         else:
             result = None
+            served = "none"
 
-    if _industry_pe_cache_ok(result):
-        diag = dict(_INDUSTRY_PE_LAST_DIAG or {})
-        diag.setdefault("stock_code", stock_code)
-        if not diag.get("status"):
-            diag["status"] = "cache_hit"
-        diag["served_from"] = trace.get("served")
-        diag["pe"] = result.get("pe")
-        diag.setdefault("is_static", False)
-        _INDUSTRY_PE_LAST_DIAG = diag
-        return result
-    # 降级：静态映射表。⚠️ 只对表里有的股票生效；查不到就是 None，
-    # 不再默认 25 倍——用"全行业默认倍数"顶替，等于把"不知道"伪装成一个具体估值。
+    # ②.5 refresh/上游失败时，合法旧内存必须能安全回退（S3-5B：
+    #     "刷新失败，当前展示旧行业 PE"—— 不能因为是一次强制刷新就把旧值丢掉）
+    if not _industry_pe_cache_ok(result) and prev_memory and not (
+            isinstance(result, dict) and result.get("is_static")):
+        status_probe, _ = _industry_pe_fetch_status(records)
+        if status_probe in ("failed", "empty"):
+            result = dict(prev_memory)
+            # 回退必须带原始抓取时间，不能把"现在"当成这份旧数据的抓取时间
+            result["_asof"] = mem_entry.get("time")
+            result["_asof_known"] = result["_asof"] is not None
+            result["_stale"] = True
+            result["_stale_reason"] = "本次刷新失败，展示的是上次成功的行业 PE"
+            served = "memory_fallback"
+
+    # ③ 组装请求级状态
+    status_from_provider, rec = _industry_pe_fetch_status(records)
+    if status_from_provider is None:
+        fetch_status, err = "not_attempted", {}
+    else:
+        fetch_status = status_from_provider if status_from_provider in (
+            "success", "empty", "failed") else "failed"
+        err = rec.get("error") or {}
+
+    dynamic_ok = _industry_pe_cache_ok(result) and not (isinstance(result, dict) and result.get("is_static"))
+
+    def _finish(payload, served_from, reason, is_static=False, fetched_at=None,
+                freshness="unknown"):
+        if trace is None:
+            return payload
+        trace.update({
+            "fetch_status": fetch_status,
+            "failed_step": err.get("step"),
+            "field": err.get("field"),
+            "http_status": err.get("http_status"),
+            "error_type": err.get("type"),
+            "served_from": served_from,
+            "freshness": freshness,
+            "fetched_at": fetched_at,
+            "is_static": bool(is_static),
+            "cache_rejected": bool(_INDUSTRY_PE_LAST_DIAG.get("cache_rejected"))
+            or bool(mem_problem),
+            "reason": reason,
+            "bk_code": (payload or {}).get("bk_code") if isinstance(payload, dict) else None,
+            "industry": (payload or {}).get("industry") if isinstance(payload, dict) else None,
+            "pe": (payload or {}).get("pe") if isinstance(payload, dict) else None,
+        })
+        trace["price_source_ok"] = dynamic_ok
+        return payload
+
+    if dynamic_ok:
+        asof = result.get("_asof")
+        stale = bool(result.get("_stale"))
+        if served == "network":
+            served_from, freshness = "network", "fresh"
+            reason = "本次取得东方财富行业 PE"
+        elif served == "memory_fallback":
+            served_from, freshness = "memory_fallback", "stale"
+            reason = ("本次刷新失败，当前展示旧行业 PE" if fetch_status == "failed"
+                      else "本次未返回行业 PE，当前展示旧缓存")
+        elif served == "file_fallback":
+            served_from, freshness = "file_fallback", "stale"
+            reason = ("本次刷新失败，当前展示旧行业 PE" if fetch_status == "failed"
+                      else "本次未返回行业 PE，当前展示旧缓存")
+        elif served in ("memory", "stale"):
+            served_from = "memory"
+            freshness = "stale" if stale else "fresh"
+            reason = "行业 PE 来自本地缓存"
+        elif served == "file":
+            served_from = "file"
+            freshness = "stale" if stale else "fresh"
+            reason = "行业 PE 来自本地缓存"
+        else:
+            served_from, freshness = (served or "none"), ("stale" if stale else "unknown")
+            reason = "行业 PE 来自本地缓存"
+        _INDUSTRY_PE_LAST_DIAG.update({
+            "status": _INDUSTRY_PE_LAST_DIAG.get("status") or "cache_hit",
+            "served_from": served_from, "pe": result.get("pe"),
+        })
+        return _finish(result, served_from, reason,
+                       is_static=False, fetched_at=asof, freshness=freshness)
+
+    # ④ 静态降级 / 不可用
     static_pe = INDUSTRY_PE_MAP.get(stock_code)
     if static_pe:
-        return {"pe": static_pe,
-                "industry": "未知",
-                "source": "static_map",
-                "source_label": "内置静态行业 PE（人工估算，非实时，仅供参考）",
-                "is_static": True,
-                "asof": None}
-    return {"pe": None,
-            "industry": "未知",
-            "source": "unavailable",
-            "source_label": "行业 PE 不可用（东财接口失败，且该股票不在静态表内）",
-            "is_static": False,
-            "asof": None,
-            "reason": "没有真实行业 PE，不用默认倍数顶替"}
+        payload = {"pe": static_pe,
+                   "industry": "未知",
+                   "source": "static_map",
+                   "source_label": "内置静态行业 PE（人工估算，非实时，仅供参考）",
+                   "is_static": True,
+                   "asof": None}
+        # 诊断保留上游真实状态（empty/failed），只补"这次用了静态参考"
+        _INDUSTRY_PE_LAST_DIAG.update({"served_from": "static_map", "pe": static_pe,
+                                       "is_static": True})
+        step = err.get("step")
+        src = {1: "行业分类查询失败", 2: "行业板块匹配失败", 3: "行业 PE 获取失败"}.get(step)
+        reason = (f"{src}（第 {step} 步），当前展示人工静态参考 PE，非实时"
+                  if src else "动态行业 PE 不可用，当前展示人工静态参考 PE，非实时")
+        return _finish(payload, "static_map", reason, is_static=True,
+                       fetched_at=None, freshness="unknown")
+
+    payload = {"pe": None,
+               "industry": "未知",
+               "source": "unavailable",
+               "source_label": "行业 PE 不可用（东财接口失败，且该股票不在静态表内）",
+               "is_static": False,
+               "asof": None,
+               "reason": "没有真实行业 PE，不用默认倍数顶替"}
+    _INDUSTRY_PE_LAST_DIAG.update({"served_from": "none", "is_static": False})
+    step = err.get("step")
+    src = {1: "行业分类查询失败", 2: "行业板块匹配失败", 3: "行业 PE 获取失败"}.get(step)
+    reason = (f"{src}（第 {step} 步），且该股票没有静态参考值" if src
+              else "行业 PE 不可用，且该股票没有静态参考值")
+    return _finish(payload, "none", reason, is_static=False,
+                   fetched_at=None, freshness="unknown")
 
 
 def get_industry_pe_diagnostic():
@@ -2099,7 +2239,8 @@ def get_industry_pe_diagnostic():
     return dict(_INDUSTRY_PE_LAST_DIAG or {})
 
 
-def get_stock_valuation(stock_code, refresh=False, trace=None):
+def get_stock_valuation(stock_code, refresh=False, trace=None,
+                        industry_trace=None, industry_holder=None):
     """个股估值（refresh=True 时强制穿透行业PE/财报缓存重新拉取）
 
     2026-11：PE 缺失不再用行业 PE 顶替。
@@ -2113,7 +2254,15 @@ def get_stock_valuation(stock_code, refresh=False, trace=None):
 
     pe = quote.get("pe")
     pb = quote.get("pb")
-    ind = get_industry_pe(stock_code, refresh=refresh)
+    # S3-5B：行业 PE 的状态跟着"这次实际使用的那一份"走。
+    # industry_holder 让路由复用同一个 ind（避免 /api/valuation 再抓一次三步链），
+    # industry_trace 只写行业 PE 自己的字段，不动财报 trace。
+    ind = (get_industry_pe(stock_code, refresh=refresh, trace=industry_trace)
+           if industry_trace is not None
+           else get_industry_pe(stock_code, refresh=refresh))
+    if industry_holder is not None:
+        industry_holder["data"] = ind
+        industry_holder["trace"] = industry_trace
     industry_pe = ind["pe"]
     industry_name = ind.get("industry", "未知")
 
@@ -2296,7 +2445,7 @@ def _mock_index_history(index_code, days=30):
 
 
 
-def estimate_intrinsic_value(stock_quote, trace=None):
+def estimate_intrinsic_value(stock_quote, trace=None, industry_trace=None):
     """估算内在价值（PE 估算法）
 
     内在价值 = 年化 EPS × 行业 PE × VALUATION_SAFETY_MARGIN
@@ -2313,7 +2462,8 @@ def estimate_intrinsic_value(stock_quote, trace=None):
     price = stock_quote.get("price")
     code = stock_quote.get("code", "")
 
-    ind = get_industry_pe(code)
+    ind = (get_industry_pe(code, trace=industry_trace)
+           if industry_trace is not None else get_industry_pe(code))
     industry_pe = ind["pe"]
     industry_name = ind.get("industry", "未知")
 
@@ -2388,6 +2538,7 @@ def estimate_intrinsic_value(stock_quote, trace=None):
             "model_params": model_params,
             "financials": fin,
             "financials_status": fin_status,
+            "industry_pe_status": dict(industry_trace) if industry_trace is not None else None,
         }
 
     intrinsic = round(eps * industry_pe * VALUATION_SAFETY_MARGIN, 2)
@@ -2405,6 +2556,7 @@ def estimate_intrinsic_value(stock_quote, trace=None):
         "model_params": model_params,
         "financials": fin,
         "financials_status": fin_status,
+        "industry_pe_status": dict(industry_trace) if industry_trace is not None else None,
     }
 
 

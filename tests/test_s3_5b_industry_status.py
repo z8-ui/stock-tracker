@@ -1,0 +1,693 @@
+# -*- coding: utf-8 -*-
+"""S3-5B：行业 PE 请求级状态、双接口透传、并发隔离。
+
+只调用生产函数（data_service.get_industry_pe / get_stock_valuation /
+estimate_intrinsic_value / routes 的 Flask 蓝图），不复制业务算法。
+Provider 用真实 EastMoneyIndustryPEProvider + 受控 requests.get，
+这样 step 1/2/3 的归因是生产代码自己算出来的，不是测试编的。
+"""
+
+import json
+import os
+import threading
+import time
+import unittest
+from unittest import mock
+
+import data_service as ds
+import services.data.providers.eastmoney_industry_pe as pe_mod
+from services.data.base import ProviderResult
+
+FIX = os.path.join(os.path.dirname(__file__), "fixtures", "s3_0")
+STEP1, STEP2, STEP3 = ("em_industry_pe_step1_stock", "em_industry_pe_step2_suggest",
+                       "em_industry_pe_step3_ulist")
+
+
+def fixture_text(key):
+    with open(os.path.join(FIX, key + ".raw"), encoding="utf-8") as f:
+        return f.read()
+
+
+class _Resp:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status_code = status
+        self.text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+
+    def json(self):
+        if isinstance(self._payload, str):
+            return json.loads(self._payload)
+        return self._payload
+
+
+def payload_step1(industry="白酒Ⅱ", present=True):
+    data = {"f57": "600519"}
+    if present:
+        data["f127"] = industry
+    return {"rc": 0, "data": data}
+
+
+def payload_step2(codes=("BK1277",)):
+    rows = [{"Code": c, "Name": "板块", "Classify": "BK", "QuoteID": "90." + c} for c in codes]
+    return {"QuotationCodeTable": {"Data": rows, "Status": 0, "TotalCount": len(rows)}}
+
+
+def payload_step3(f9=2274, bk="BK1277", include_f9=True):
+    rec = {"f12": bk, "f14": "白酒Ⅱ"}
+    if include_f9:
+        rec["f9"] = f9
+    return {"rc": 0, "data": {"total": 1, "diff": [rec]}}
+
+
+def router(step1=None, step2=None, step3=None):
+    mapping = {
+        "stock/get": step1 if step1 is not None else _Resp(payload_step1()),
+        "suggest/get": step2 if step2 is not None else _Resp(payload_step2()),
+        "ulist.np/get": step3 if step3 is not None else _Resp(payload_step3()),
+    }
+    calls = []
+
+    def fake_get(url, params=None, **kwargs):
+        calls.append(url)
+        for key, resp in mapping.items():
+            if key in url:
+                if isinstance(resp, Exception):
+                    raise resp
+                return resp
+        raise AssertionError("未预期 URL：" + url)
+
+    return fake_get, calls
+
+
+def _good(pe=22.74, **extra):
+    finite = isinstance(pe, (int, float)) and pe == pe and abs(pe) != float("inf")
+    d = {"pe": pe, "industry": "白酒Ⅱ", "source": "eastmoney",
+         "source_label": "东方财富行业板块动态 PE（实时接口）", "is_static": False,
+         "bk_code": "BK1277"}
+    if finite:
+        d["pe_raw"] = round(pe * 100)
+        d["f9_scale"] = 100
+    d.update(extra)
+    return d
+
+
+class Base(unittest.TestCase):
+    """隔离 _data_cache.json、交易时段与内存缓存。"""
+
+    def setUp(self):
+        self.file_cache = {}
+        self.saved = 0
+
+        def load():
+            return dict(self.file_cache)
+
+        def save(cache_dict):
+            self.file_cache.clear()
+            self.file_cache.update(cache_dict)
+            self.saved += 1
+            return True
+
+        def update(key, value, fetched_at, meta=None, drop_meta=False):
+            self.file_cache[key] = {"__data": value, "fetched_at": fetched_at}
+            self.saved += 1
+            return True
+
+        self._patches = [
+            mock.patch.object(ds, "_load_cache", side_effect=load),
+            mock.patch.object(ds, "_save_cache", side_effect=save),
+            mock.patch.object(ds, "_cache_update", side_effect=update),
+            mock.patch.object(ds, "_market_status", return_value=("交易中", True)),
+        ]
+        for p in self._patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.clear_mem()
+        self.addCleanup(self.clear_mem)
+
+    def clear_mem(self):
+        # 单飞标记与内存缓存一样是进程级状态：测试之间必须清干净，否则
+        # 上一个用例的 in-flight 会让下一个用例静默跳过 SWR/抓取
+        if hasattr(ds, "_IN_FLIGHT"):
+            ds._IN_FLIGHT.clear()
+        for k in list(ds._IN_MEMORY_CACHE):
+            if k.startswith("industry_pe_"):
+                ds._IN_MEMORY_CACHE.pop(k, None)
+                ds._LAST_SUCCESS.pop(k, None)
+
+    def closed(self):
+        """把时段切成休市：文件缓存优先（生产逻辑，不 mock 业务分支）。"""
+        self._patches[3].stop()
+        self._patches[3] = mock.patch.object(ds, "_market_status",
+                                             return_value=("已收盘", False))
+        self._patches[3].start()
+
+    def controlled_swr(self):
+        """把 _spawn_refresh 换成"我们持有线程"的版本：可 join，不靠 sleep 碰运气。
+
+        行为与生产同构：成功后写内存 + 文件（_cache_update）。
+        """
+        swr = {"threads": [], "calls": 0}
+
+        def spawn(cache_key, fetcher, validate_fn, meta_fn=None):
+            def run():
+                swr["calls"] += 1
+                value = fetcher()
+                if value is not None and (validate_fn is None or validate_fn(value)):
+                    ts = time.time()
+                    ds._IN_MEMORY_CACHE[cache_key] = {"data": value, "time": ts}
+                    ds._LAST_SUCCESS[cache_key] = ts
+                    ds._cache_update(cache_key, value, ts)
+            th = threading.Thread(target=run, daemon=True)
+            swr["threads"].append(th)
+            th.start()
+
+        patcher = mock.patch.object(ds, "_spawn_refresh", side_effect=spawn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return swr
+
+    @staticmethod
+    def join_swr(swr, timeout=5):
+        for th in swr["threads"]:
+            th.join(timeout)
+
+    def set_memory(self, entry, code="600519"):
+        ds._IN_MEMORY_CACHE["industry_pe_" + code] = entry
+
+    def set_file(self, entry, code="600519"):
+        self.file_cache["industry_pe_" + code] = entry
+
+    def provider(self, **kw):
+        fake, calls = router(**kw)
+        return mock.patch.object(pe_mod.requests, "get", side_effect=fake), calls
+
+    def status_keys(self):
+        return {"stock_code", "fetch_status", "failed_step", "field", "http_status",
+                "error_type", "served_from", "freshness", "fetched_at", "is_static",
+                "cache_rejected", "reason", "bk_code", "industry", "pe"}
+
+
+# ==================================================== A. 请求级状态矩阵（20）
+class TestA_StatusMatrix(Base):
+    def test_a01_success_network(self):
+        tr = {}
+        p, _ = self.provider()
+        with p:
+            out = ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(out["pe"], 22.74)
+        self.assertEqual(tr["fetch_status"], "success")
+        self.assertEqual(tr["served_from"], "network")
+        self.assertEqual(tr["freshness"], "fresh")
+        self.assertFalse(tr["is_static"])
+        self.assertIsNotNone(tr["fetched_at"])
+        self.assertIsNone(tr["failed_step"])
+        self.assertEqual(tr["reason"], "本次取得东方财富行业 PE")
+        self.assertEqual(tr["bk_code"], "BK1277")
+        self.assertTrue(self.status_keys() <= set(tr))
+
+    def test_a02_step1_empty(self):
+        tr = {}
+        p, _ = self.provider(step1=_Resp(payload_step1(present=False)))
+        with p:
+            out = ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(tr["fetch_status"], "empty")
+        self.assertEqual(tr["failed_step"], 1)
+        self.assertEqual(tr["field"], "f127")
+        self.assertEqual(tr["served_from"], "static_map")
+        self.assertTrue(tr["is_static"])
+        self.assertEqual(out["pe"], 35)
+        self.assertIsNone(tr["fetched_at"])
+
+    def test_a03_step1_failed(self):
+        tr = {}
+        p, _ = self.provider(step1=_Resp({"rc": 0}, status=500))
+        with p:
+            ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(tr["fetch_status"], "failed")
+        self.assertEqual(tr["failed_step"], 1)
+        self.assertEqual(tr["http_status"], 500)
+        self.assertEqual(tr["served_from"], "static_map")
+
+    def test_a04_step2_empty(self):
+        tr = {}
+        p, _ = self.provider(step2=_Resp(payload_step2(codes=())))
+        with p:
+            ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(tr["fetch_status"], "empty")
+        self.assertEqual(tr["failed_step"], 2)
+        self.assertEqual(tr["served_from"], "static_map")
+
+    def test_a05_step2_failed(self):
+        tr = {}
+        p, _ = self.provider(step2=_Resp({"QuotationCodeTable": None}, status=503))
+        with p:
+            ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(tr["fetch_status"], "failed")
+        self.assertEqual(tr["failed_step"], 2)
+        self.assertEqual(tr["http_status"], 503)
+
+    def test_a06_step3_empty(self):
+        tr = {}
+        p, _ = self.provider(step3=_Resp({"rc": 0, "data": {"total": 0, "diff": []}}))
+        with p:
+            ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(tr["fetch_status"], "empty")
+        self.assertEqual(tr["failed_step"], 3)
+
+    def test_a07_step3_failed(self):
+        tr = {}
+        p, _ = self.provider(step3=_Resp(payload_step3(include_f9=False)))
+        with p:
+            ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(tr["fetch_status"], "failed")
+        self.assertEqual(tr["failed_step"], 3)
+        self.assertEqual(tr["field"], "f9")
+
+    def test_a08_memory_hit(self):
+        ts = time.time() - 60
+        self.set_memory({"data": _good(), "time": ts})
+        tr = {}
+        p, calls = self.provider()
+        with p:
+            out = ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(out["pe"], 22.74)
+        self.assertEqual(tr["fetch_status"], "not_attempted", "纯缓存命中不能记成 success")
+        self.assertEqual(tr["served_from"], "memory")
+        self.assertEqual(tr["freshness"], "fresh")
+        self.assertAlmostEqual(tr["fetched_at"], ts, delta=0.01)
+        self.assertIsNone(tr["failed_step"])
+        self.assertEqual(calls, [], "缓存命中不得请求上游")
+
+    def test_a09_file_hit(self):
+        self.closed()          # 休市才会优先读文件缓存（生产规则，不改代码）
+        ts = time.time() - 120
+        self.set_file({"__data": _good(), "fetched_at": ts})
+        tr = {}
+        p, calls = self.provider()
+        with p:
+            ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(tr["fetch_status"], "not_attempted")
+        self.assertEqual(tr["served_from"], "file")
+        self.assertAlmostEqual(tr["fetched_at"], ts, delta=0.01)
+        self.assertEqual(calls, [])
+
+    def test_a10_refresh_failed_memory_fallback(self):
+        ts = time.time() - 100
+        self.set_memory({"data": _good(), "time": ts})
+        tr = {}
+        p, _ = self.provider(step3=_Resp({}, status=500))
+        with p:
+            out = ds.get_industry_pe("600519", refresh=True, trace=tr)
+        self.assertEqual(out["pe"], 22.74)
+        self.assertEqual(tr["fetch_status"], "failed")
+        self.assertEqual(tr["served_from"], "memory_fallback")
+        self.assertEqual(tr["freshness"], "stale")
+        self.assertEqual(tr["reason"], "本次刷新失败，当前展示旧行业 PE")
+        self.assertAlmostEqual(tr["fetched_at"], ts, delta=0.01)
+
+    def test_a11_refresh_failed_file_fallback(self):
+        ts = time.time() - 200
+        self.set_file({"__data": _good(), "fetched_at": ts})
+        tr = {}
+        p, _ = self.provider(step1=_Resp({}, status=502))
+        with p:
+            out = ds.get_industry_pe("600519", refresh=True, trace=tr)
+        self.assertEqual(out["pe"], 22.74)
+        self.assertEqual(tr["served_from"], "file_fallback")
+        self.assertEqual(tr["freshness"], "stale")
+
+    def test_a12_upstream_empty_cache_fallback(self):
+        ts = time.time() - 300
+        self.set_memory({"data": _good(), "time": ts})
+        tr = {}
+        p, _ = self.provider(step3=_Resp({"rc": 0, "data": {"total": 0, "diff": []}}))
+        with p:
+            ds.get_industry_pe("600519", refresh=True, trace=tr)
+        self.assertEqual(tr["fetch_status"], "empty", "empty 不能变成 failed")
+        self.assertEqual(tr["served_from"], "memory_fallback")
+        self.assertEqual(tr["reason"], "本次未返回行业 PE，当前展示旧缓存")
+        self.assertEqual(tr["failed_step"], 3)
+
+    def test_a13_failed_static_hit(self):
+        tr = {}
+        p, _ = self.provider(step2=_Resp({}, status=500))
+        with p:
+            out = ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(out["pe"], 35)
+        self.assertTrue(out["is_static"])
+        self.assertEqual(tr["fetch_status"], "failed", "失败与静态降级可以同时成立")
+        self.assertEqual(tr["served_from"], "static_map")
+        self.assertTrue(tr["is_static"])
+        self.assertIsNone(tr["fetched_at"], "静态值不得有抓取时间")
+        self.assertIn("第 2 步", tr["reason"])
+
+    def test_a14_failed_no_static(self):
+        tr = {}
+        p, _ = self.provider(step1=_Resp({}, status=500))
+        with p:
+            out = ds.get_industry_pe("600000", trace=tr)
+        self.assertIsNone(out["pe"])
+        self.assertEqual(out["source"], "unavailable")
+        self.assertEqual(tr["served_from"], "none")
+        self.assertEqual(tr["fetch_status"], "failed")
+        json.dumps(tr, allow_nan=False)
+
+    def test_a15_invalid_cache_then_success(self):
+        self.set_memory({"data": _good(float("inf")), "time": time.time()})
+        tr = {}
+        p, calls = self.provider()
+        with p:
+            out = ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(out["pe"], 22.74)
+        self.assertEqual(tr["fetch_status"], "success")
+        self.assertEqual(tr["served_from"], "network")
+        self.assertTrue(tr["cache_rejected"])
+        self.assertEqual(len(calls), 3, "非法缓存被拒后走完整三步链（3 个 HTTP 请求）")
+
+    def test_a16_invalid_cache_then_failed(self):
+        self.set_memory({"data": _good(float("inf")), "time": time.time()})
+        tr = {}
+        p, _ = self.provider(step1=_Resp({}, status=500))
+        with p:
+            out = ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(out["pe"], 35)
+        self.assertEqual(tr["fetch_status"], "failed")
+        self.assertEqual(tr["served_from"], "static_map")
+        self.assertTrue(tr["cache_rejected"])
+
+    def test_a17_unknown_fetched_at(self):
+        self.closed()
+        self.set_file({"__data": _good()})          # 旧格式：没有 fetched_at
+        tr = {}
+        p, _ = self.provider(step1=_Resp({}, status=500))
+        with p:
+            ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(tr["served_from"], "file_fallback")
+        self.assertIsNone(tr["fetched_at"], "不知道就说不知道，不能拿 now 顶替")
+        self.assertEqual(tr["fetch_status"], "failed")
+
+    def test_a18_legal_high_pe(self):
+        tr = {}
+        p, _ = self.provider(step3=_Resp(payload_step3(f9=55001)))
+        with p:
+            out = ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(out["pe"], 550.01)
+        self.assertFalse(tr["is_static"])
+        self.assertEqual(tr["fetch_status"], "success")
+
+    def test_a19_pe_null(self):
+        tr = {}
+        p, _ = self.provider(step3=_Resp(payload_step3(include_f9=False)))
+        with p:
+            out = ds.get_industry_pe("600000", trace=tr)
+        self.assertIsNone(out["pe"])
+        self.assertIsNone(tr["pe"])
+        self.assertEqual(tr["served_from"], "none")
+
+    def test_a20_static_vs_dynamic_source(self):
+        tr_dyn = {}
+        p, _ = self.provider()
+        with p:
+            dyn = ds.get_industry_pe("600519", trace=tr_dyn)
+        self.assertEqual(dyn["source"], "eastmoney")
+        self.assertFalse(dyn["is_static"])
+        self.assertFalse(tr_dyn["is_static"])
+
+        tr_st = {}
+        p, _ = self.provider(step1=_Resp({}, status=500))
+        with p:
+            st = ds.get_industry_pe("300750", trace=tr_st)
+        self.assertEqual(st["source"], "static_map")
+        self.assertTrue(st["is_static"])
+        self.assertTrue(tr_st["is_static"])
+        self.assertEqual(st["asof"], None)
+
+
+# ============================================ B. 并发 / SWR 隔离（8）
+class TestB_Concurrency(Base):
+    def test_b01_different_stocks_isolated(self):
+        results = {}
+
+        def fake(name, code, **kw):
+            return ProviderResult(dict(_good(pe=20.0 if code == "600519" else 40.0),
+                                       bk_code="BK1" if code == "600519" else "BK2"),
+                                  "eastmoney_industry_pe", "success", "", time.time(), False, None)
+
+        barrier = threading.Barrier(2)
+
+        def worker(code):
+            tr = {}
+            barrier.wait()
+            out = ds.get_industry_pe(code, trace=tr)
+            results[code] = (out, tr)
+
+        # patch 只能有一个 owner：两个线程同时 with patch 同一属性，
+        # 退出顺序会互相覆盖，最后把 mock 永久留在模块上（后续用例就会静默走假数据）
+        ts = [threading.Thread(target=worker, args=(c,)) for c in ("600519", "300750")]
+        with mock.patch.object(ds._providers, "call", side_effect=fake):
+            [t.start() for t in ts]
+            [t.join(5) for t in ts]
+        self.assertEqual(results["600519"][0]["pe"], 20.0)
+        self.assertEqual(results["300750"][0]["pe"], 40.0)
+        self.assertEqual(results["600519"][1]["bk_code"], "BK1")
+        self.assertEqual(results["300750"][1]["stock_code"], "300750")
+        self.assertEqual(results["600519"][1]["served_from"], "network")
+
+    def test_b02_same_stock_concurrent(self):
+        """同一只股票并发：允许一个走网络、另一个命中刚写入的缓存，但两者数值必须一致。"""
+        results = []
+        lock = threading.Lock()
+        gate = threading.Event()
+
+        def fake(name, code, **kw):
+            gate.wait(2)
+            return ProviderResult(dict(_good()), "eastmoney_industry_pe",
+                                  "success", "", time.time(), False, None)
+
+        def worker():
+            tr = {}
+            out = ds.get_industry_pe("600519", trace=tr)
+            with lock:
+                results.append((out["pe"], tr))
+
+        ts = [threading.Thread(target=worker) for _ in range(2)]
+        with mock.patch.object(ds._providers, "call", side_effect=fake):
+            [t.start() for t in ts]
+            gate.set()
+            [t.join(5) for t in ts]
+        self.assertEqual(len(results), 2)
+        for pe, tr in results:
+            self.assertEqual(pe, 22.74)
+            self.assertEqual(tr["stock_code"], "600519")
+            self.assertIn(tr["fetch_status"], ("success", "not_attempted"))
+            self.assertIn(tr["served_from"], ("network", "memory"))
+            self.assertEqual(tr["pe"], 22.74)
+
+    def test_b03_background_finishes_first_does_not_touch_trace(self):
+        """过期合法缓存 → 前台拿到旧值 + 后台刷新；后台先完成也不能改写前台 trace。"""
+        ts = time.time() - 7200
+        self.set_memory({"data": _good(), "time": ts})
+        self.set_file({"__data": _good(), "fetched_at": ts})
+        started, release = threading.Event(), threading.Event()
+
+        def fake_get(url, params=None, **kwargs):
+            started.set()
+            release.wait(5)
+            if "stock/get" in url:
+                return _Resp(payload_step1())
+            if "suggest/get" in url:
+                return _Resp(payload_step2())
+            return _Resp(payload_step3(f9=3333))
+
+        swr = self.controlled_swr()
+        tr = {}
+        with mock.patch.object(pe_mod.requests, "get", side_effect=fake_get):
+            out = ds.get_industry_pe("600519", trace=tr)
+            snapshot = dict(tr)
+            self.assertEqual(swr["calls"], 1, "过期合法缓存应触发一次后台 SWR")
+            self.assertTrue(started.wait(2), "后台 SWR 应该已经启动")
+            release.set()
+            self.join_swr(swr)
+
+        self.assertEqual(out["pe"], 22.74)
+        self.assertEqual(snapshot["fetch_status"], "not_attempted")
+        self.assertEqual(snapshot["served_from"], "memory")
+        self.assertEqual(tr, snapshot, "后台刷新不得修改前台已确定的 trace")
+        self.assertEqual(ds._IN_MEMORY_CACHE["industry_pe_600519"]["data"]["pe"], 33.33,
+                         "后台刷新本身应正常更新缓存")
+
+    def test_b04_foreground_sync_refresh(self):
+        self.set_memory({"data": _good(), "time": time.time() - 60})
+        tr = {}
+        p, calls = self.provider(step3=_Resp(payload_step3(f9=3333)))
+        with p:
+            out = ds.get_industry_pe("600519", refresh=True, trace=tr)
+        self.assertEqual(out["pe"], 33.33)
+        self.assertEqual(tr["served_from"], "network")
+        self.assertEqual(tr["fetch_status"], "success")
+        self.assertEqual(len(calls), 3, "同步 refresh 只允许一组三步链")
+        self.assertEqual(ds._IN_MEMORY_CACHE["industry_pe_600519"]["data"]["pe"], 33.33)
+
+    def test_b05_background_failure_keeps_old_pe(self):
+        ts = time.time() - 7200
+        self.set_memory({"data": _good(), "time": ts})
+        self.set_file({"__data": _good(), "fetched_at": ts})
+        started, release = threading.Event(), threading.Event()
+
+        def fake(name, code, **kw):
+            started.set()
+            release.wait(5)
+            return ProviderResult(None, "eastmoney_industry_pe", "failed", "",
+                                  time.time(), False, {"step": 3, "message": "boom"})
+
+        swr = self.controlled_swr()
+        with mock.patch.object(ds._providers, "call", side_effect=fake):
+            out = ds.get_industry_pe("600519")
+            self.assertTrue(started.wait(2))
+            release.set()
+            self.join_swr(swr)
+        self.assertEqual(out["pe"], 22.74)
+        self.assertEqual(ds._IN_MEMORY_CACHE["industry_pe_600519"]["data"]["pe"], 22.74,
+                         "后台失败不得删除合法旧 PE")
+
+    def test_b06_cache_hit_does_not_inherit_previous_failure(self):
+        ds._INDUSTRY_PE_LAST_DIAG = {"status": "failed", "error": {"step": 2}, "stock_code": "600519"}
+        self.set_memory({"data": _good(), "time": time.time() - 30})
+        tr = {}
+        p, _ = self.provider(step1=_Resp({}, status=500))
+        with p:
+            ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(tr["fetch_status"], "not_attempted")
+        self.assertIsNone(tr["failed_step"])
+        self.assertIsNone(tr["error_type"])
+        self.assertEqual(tr["reason"], "行业 PE 来自本地缓存")
+
+    def test_b07_upstream_empty_stays_empty(self):
+        tr = {}
+        p, _ = self.provider(step3=_Resp({"rc": 0, "data": {"total": 0, "diff": []}}))
+        with p:
+            ds.get_industry_pe("600519", refresh=True, trace=tr)
+        self.assertEqual(tr["fetch_status"], "empty")
+        self.assertNotEqual(tr["fetch_status"], "failed")
+
+    def test_b08_status_matches_returned_data(self):
+        ts = time.time() - 45
+        self.set_memory({"data": _good(), "time": ts})
+        tr = {}
+        p, _ = self.provider()
+        with p:
+            out = ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(tr["pe"], out["pe"])
+        self.assertEqual(tr["industry"], out["industry"])
+        self.assertEqual(tr["is_static"], out["is_static"])
+        self.assertEqual(tr["fetched_at"], out["_asof"])
+
+
+try:
+    from flask import Flask
+    import routes as routes_mod
+    HAS_FLASK = True
+except Exception:                                   # pragma: no cover
+    HAS_FLASK = False
+
+QUOTE = {"code": "600519", "name": "贵州茅台", "price": 1500.0, "pe": 30.0, "pb": 8.0}
+
+
+# ================================================ C. 两个接口透传 / 复用
+@unittest.skipUnless(HAS_FLASK, "没有 Flask")
+class TestC_ApiPassThrough(Base):
+    def setUp(self):
+        super().setUp()
+        self.app = Flask(__name__)
+        self.app.register_blueprint(routes_mod.bp)
+        self.client = self.app.test_client()
+        self.addCleanup(mock.patch.stopall)
+        for p in (mock.patch.object(ds, "get_stock_quote", return_value=dict(QUOTE)),
+                  mock.patch.object(routes_mod, "get_stock_quote", return_value=dict(QUOTE))):
+            p.start()
+
+    def _get(self, path):
+        resp = self.client.get(path)
+        return resp.status_code, resp.get_json()
+
+    def test_c01_valuation_has_status_and_old_fields(self):
+        p, _ = self.provider()
+        with p:
+            code, body = self._get("/api/valuation?code=600519")
+        self.assertEqual(code, 200)
+        chart = body["data"]
+        for key in ("pe", "industry_pe", "industry_name", "industry_pe_source",
+                    "industry_pe_source_label", "industry_pe_is_static", "deviation_pe",
+                    "level", "financials", "financials_status"):
+            self.assertIn(key, chart)
+        st = chart["industry_pe_status"]
+        self.assertTrue(self.status_keys() <= set(st))
+        self.assertEqual(st["fetch_status"], "success")
+        self.assertEqual(st["served_from"], "network")
+        self.assertEqual(st["pe"], chart["industry_pe"])
+
+    def test_c02_valuation_refresh_single_chain(self):
+        p, calls = self.provider()
+        with p:
+            code, body = self._get("/api/valuation?code=600519&refresh=1")
+        self.assertEqual(code, 200)
+        ind_calls = [u for u in calls if "push2.eastmoney.com" in u or "searchapi.eastmoney.com" in u]
+        self.assertEqual(len(ind_calls), 3,
+                         "refresh=1 只能执行一组行业 PE 三步链（3 个请求），不能 6 个；"
+                         "第 4 个请求属于 F10 财报，是另一条链")
+        st = body["data"]["industry_pe_status"]
+        self.assertEqual(st["served_from"], "network")
+        self.assertEqual(body["data"]["industry_pe"], 22.74)
+
+    def test_c03_valuation_chart_and_deviation_share_snapshot(self):
+        p, _ = self.provider()
+        with p:
+            _, body = self._get("/api/valuation?code=600519")
+        chart = body["data"]
+        self.assertEqual(chart["industry_pe"], chart["industry_pe_status"]["pe"])
+        # 偏离度按同一份行业 PE 算：(30 - 22.74)/22.74
+        self.assertAlmostEqual(chart["deviation_pe"], round((30 - 22.74) / 22.74 * 100, 1), 1)
+
+    def test_c04_valuation_empty_still_200(self):
+        p, _ = self.provider(step3=_Resp({"rc": 0, "data": {"total": 0, "diff": []}}))
+        with p:
+            code, body = self._get("/api/valuation?code=600519")
+        self.assertEqual(code, 200)
+        st = body["data"]["industry_pe_status"]
+        self.assertEqual(st["fetch_status"], "empty")
+        self.assertEqual(st["served_from"], "static_map")
+
+    def test_c05_intrinsic_has_status(self):
+        p, _ = self.provider()
+        with p:
+            code, body = self._get("/api/intrinsic-value?code=600519")
+        self.assertEqual(code, 200)
+        iv = body["data"]
+        st = iv["industry_pe_status"]
+        self.assertEqual(st["fetch_status"], "success")
+        self.assertEqual(st["served_from"], "network")
+        self.assertEqual(iv["industry_pe"], 22.74)
+        for key in ("intrinsic_value", "gap", "model_params", "financials", "financials_status"):
+            self.assertIn(key, iv)
+
+    def test_c06_intrinsic_unchanged_formula(self):
+        """同一份输入，公式结果必须等于 eps × industry_pe × margin。"""
+        p, _ = self.provider()
+        with p:
+            _, body = self._get("/api/intrinsic-value?code=600519")
+        iv = body["data"]
+        mp = iv["model_params"]
+        if iv["intrinsic_value"] is not None:
+            self.assertAlmostEqual(iv["intrinsic_value"],
+                                   round(iv["eps"] * iv["industry_pe"] * mp["safety_margin"], 2), 2)
+
+    def test_c07_strict_json(self):
+        p, _ = self.provider(step1=_Resp({}, status=500))
+        with p:
+            code, body = self._get("/api/valuation?code=600000")
+        self.assertEqual(code, 200)
+        json.dumps(body, allow_nan=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

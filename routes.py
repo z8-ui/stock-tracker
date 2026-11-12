@@ -305,9 +305,15 @@ def api_valuation():
     code = request.args.get("code", "600519")
     name = request.args.get("name", "未知")
     refresh = request.args.get("refresh", "") == "1"
-    data = get_stock_valuation(code, refresh=refresh)
-    # 动态行业 PE（东财板块实时，失败降级静态映射表）
-    ind = get_industry_pe(code, refresh=refresh)
+    # S3-5B：行业 PE 只取一次，图表和偏离度共用同一份快照；
+    # refresh=1 时也不会再执行第二组三步链。状态从这次调用的 trace 里读。
+    ind_holder, ind_trace = {}, {}
+    data = get_stock_valuation(code, refresh=refresh,
+                              industry_trace=ind_trace, industry_holder=ind_holder)
+    ind = ind_holder.get("data")
+    if ind is None:
+        # 行情缺失时 get_stock_valuation 提前返回，这里仍需要行业 PE 才能给出图表
+        ind = get_industry_pe(code, refresh=refresh, trace=ind_trace)
     chart = build_valuation_chart(name, data, industry_pe=ind["pe"])
     if chart:
         chart["industry_name"] = ind.get("industry", "未知")
@@ -316,6 +322,9 @@ def api_valuation():
         chart["industry_pe_source_label"] = ind.get("source_label", "")
         chart["industry_pe_is_static"] = bool(ind.get("is_static"))
         chart["industry_pe_asof"] = ind.get("_asof")
+        # S3-5B：本次请求自己的行业 PE 状态（来源 / 新鲜度 / 失败步骤），
+        # 与 industry_pe 业务值并列，不替换任何既有字段
+        chart["industry_pe_status"] = dict(ind_trace)
         # 透明化（P1-4）：行情时间/来源、财报期、偏离口径说明，全部随响应返回
         chart["quote_asof"] = data.get("_asof")
         chart["quote_source"] = data.get("_source", "")
@@ -505,8 +514,9 @@ def api_intrinsic_value():
     quote = get_stock_quote(code)
     if not quote:
         return jsonify({"code": 500, "msg": "获取数据失败"})
-    iv = estimate_intrinsic_value(quote)
-    # estimate_intrinsic_value 内部为自己的请求生成了状态，这里只是原样带出
+    # S3-5B：行业 PE 请求级状态由本次调用产生，随响应带出（不读模块级诊断）
+    iv_trace = {}
+    iv = estimate_intrinsic_value(quote, industry_trace=iv_trace)
     return jsonify({"code": 200, "data": iv})
 
 

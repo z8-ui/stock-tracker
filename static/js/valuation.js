@@ -451,9 +451,23 @@ function loadStockVal(code, name, refresh) {
             var devTxt = isNum(d.deviation_pe)
                 ? '<span style="color:' + levelColor + ';font-weight:bold;">' + (d.deviation_pe > 0 ? '+' : '') + d.deviation_pe + '%</span>'
                 : NA;
-            var peSrcTxt = d.industry_pe_is_static
-                ? '⚠ ' + valEsc(d.industry_pe_source_label || '静态行业PE（人工估算，非实时）')
-                : (d.industry_pe_source === 'eastmoney' ? '东财实时板块' : '不可用（接口未返回且不在静态表内）');
+            // S3-5B：来源说明以请求级状态为准；状态缺失时退回旧字段，避免老响应变空白
+            var ipStatus = d.industry_pe_status || null;
+            var ipView = (window.industryPeStatus && window.industryPeStatus.view)
+                ? window.industryPeStatus.view(ipStatus) : null;
+            var peSrcTxt;
+            if (ipView) {
+                peSrcTxt = (ipView.kind === 'static' ? '⚠ ' : '') + valEsc(ipView.message);
+            } else {
+                peSrcTxt = d.industry_pe_is_static
+                    ? '⚠ ' + valEsc(d.industry_pe_source_label || '静态行业PE（人工估算，非实时）')
+                    : (d.industry_pe_source === 'eastmoney' ? '东财实时板块' : '不可用（接口未返回且不在静态表内）');
+            }
+            // 旧缓存/回退必须显示原始抓取时间，且明确不能说成"本次实时"
+            var peAsofTxt = '';
+            if (ipView && ipView.fetchedAt && ipView.kind !== 'live') {
+                peAsofTxt = ' · 数据抓取于 ' + new Date(ipView.fetchedAt * 1000).toLocaleString();
+            }
             var actBox = document.getElementById('val-main-actions');
             if (actBox) actBox.innerHTML = wlBtn + refreshBtn;
             var titleBox = document.getElementById('val-main-title');
@@ -467,7 +481,7 @@ function loadStockVal(code, name, refresh) {
                 '<div class="summary-row"><span class="label">偏离度</span><span class="value">' + devTxt + '</span></div>' +
                 '<div class="summary-row"><span class="label">结论</span><span class="value" style="color:' + levelColor + ';font-weight:bold;">' + valEsc(d.level) + '</span></div>' +
                 (d.level_reason ? '<p style="color:#ffb74d;font-size:12px;margin-top:6px;">' + valEsc(d.level_reason) + '</p>' : '') +
-                '<p style="color:#8892b0;font-size:12px;margin-top:6px;">行业PE来源：' + peSrcTxt + '</p>' +
+                '<p style="color:#8892b0;font-size:12px;margin-top:6px;">行业PE来源：' + peSrcTxt + valEsc(peAsofTxt) + '</p>' +
                 '<p style="color:#8892b0;font-size:11px;margin-top:2px;">' +
                     '行情时间：' + (d.quote_asof ? new Date(d.quote_asof * 1000).toLocaleString() : '未知') +
                     (d.quote_source ? ' · 来源 ' + valEsc(d.quote_source) : '') +
