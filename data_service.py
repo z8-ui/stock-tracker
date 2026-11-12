@@ -20,6 +20,7 @@ from market_calendar import load_calendar, is_trading_day
 
 # V2.1 S1：数据源访问开始走 Provider 体系（目前只搬了腾讯行情）
 from services.data import registry as _providers
+from services.data.providers.eastmoney_industry_pe import PE_SANE_MAX
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -1786,56 +1787,126 @@ def get_latest_financials(stock_code, refresh=False, trace=None):
     return fin
 
 
+# ---- S3-5A：行业 PE 三步链的缓存有效性 + 最近一次诊断 ----------------------
+# Provider 保证"这次三步走完的 PE"是有限正数；但历史 _data_cache.json 里的
+# industry_pe_{code} 条目没经过新 Provider，可能是：
+#   1) pe 为 NaN/Infinity（严格 JSON 序列化会炸）；
+#   2) 忘了 /100 的原始 f9（2274 当成 2274 倍，偏离度立刻变成 -98%）；
+#   3) 结构被改坏（pe 是字符串/布尔/list）。
+# 三种都按"无效缓存"处理：淘汰这条 industry_pe_{code} 后由 fn 重新抓一次，
+# 绝不把坏值当有效数据返回，也不修改全局缓存信封格式。
+_INDUSTRY_PE_LAST_DIAG = {}
+
+
+def _industry_pe_sane(value):
+    """行业 PE 是否可用：dict + 有限正数 + 不超过合理上界（防未归一化的 f9）。"""
+    if not isinstance(value, dict):
+        return False
+    pe = value.get("pe")
+    if isinstance(pe, bool) or not isinstance(pe, (int, float)):
+        return False
+    try:
+        num = float(pe)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(num):
+        return False
+    return 0 < num <= PE_SANE_MAX
+
+
+def _drop_industry_pe_cache(stock_code):
+    """只淘汰这一只股票的行业 PE 缓存（内存 + 文件），不动别的 key。
+
+    为什么需要：industry_pe_{code} 的旧条目可能是"忘了 /100"的 2274，
+    或者 NaN/Infinity。这类值的形状是合法 dict、pe 也是数字，
+    光靠 Provider 校验拦不住——它们在写入缓存那天就已经是坏值。
+    这里按层删，另一只股票 / 其它 Provider 的缓存一概不碰。
+    """
+    key = f"industry_pe_{stock_code}"
+    _IN_MEMORY_CACHE.pop(key, None)
+    _LAST_SUCCESS.pop(key, None)
+    try:
+        with _CACHE_LOCK:
+            cache = _load_cache()
+            if isinstance(cache, dict) and key in cache:
+                cache.pop(key, None)
+                _save_cache(cache)
+    except Exception:
+        pass
+
+
 def get_industry_pe(stock_code, refresh=False):
-    """动态获取行业平均 PE（东财三步链：个股→行业名 f127→suggest搜BK→板块PE f9×100）
+    """动态获取行业平均 PE（东财三步链，S3-5A 已迁入 Provider）
+
+    三步链实现见 services/data/providers/eastmoney_industry_pe.py：
+      第 1 步 push2.eastmoney.com/api/qt/stock/get       secid + f57,f127 → 行业名
+      第 2 步 searchapi.eastmoney.com/api/suggest/get    input=行业名 type=14 → BK 板块
+      第 3 步 push2.eastmoney.com/api/qt/ulist.np/get    secids=90.BKxxxx → f9/100 = PE
+
+    本函数只剩三件事：调 Provider、沿用原 3600 s 缓存键、失败降级静态表。
+    每一步失败原因（step / reason / field / http_status）在 ProviderResult.error；
+    最近一次结果另存 _INDUSTRY_PE_LAST_DIAG，**仅供排查**，不是请求级状态源。
 
     失败降级到 INDUSTRY_PE_MAP 静态表；**表里没有就是 None**（不再默认 25 倍）。
     返回值带 source/source_label/is_static，页面必须把静态值标成"参考值"。
     """
-    def fetch():
-        market = "1" if stock_code.startswith(("6", "9")) else "0"
-        try:
-            # 1) 个股 → 行业名（f127，如"白酒Ⅱ"）
-            r = requests.get(
-                "https://push2.eastmoney.com/api/qt/stock/get",
-                params={"secid": f"{market}.{stock_code}", "fields": "f57,f127"},
-                headers=HEADERS, timeout=6)
-            d = r.json().get("data") or {}
-            ind_name = d.get("f127")
-            if not ind_name:
-                return None
-            # 2) 行业名 → 板块代码（suggest type=14 板块，取第一个 BK 开头）
-            r2 = requests.get(
-                "https://searchapi.eastmoney.com/api/suggest/get",
-                params={"input": ind_name, "type": "14", "count": "5"},
-                headers=HEADERS, timeout=6)
-            data = (r2.json().get("QuotationCodeTable") or {}).get("Data") or []
-            bk = next((it.get("Code") for it in data if str(it.get("Code") or "").startswith("BK")), None)
-            if not bk:
-                return None
-            # 3) 板块 → 动态 PE（f9，放大100倍）
-            r3 = requests.get(
-                "https://push2.eastmoney.com/api/qt/ulist.np/get",
-                params={"secids": f"90.{bk}", "fields": "f12,f14,f9"},
-                headers=HEADERS, timeout=6)
-            diff = (r3.json().get("data") or {}).get("diff") or []
-            if not diff:
-                return None
-            pe = diff[0].get("f9")
-            if not pe or pe <= 0:
-                return None
-            return {"pe": round(pe / 100, 2),
-                    "industry": ind_name,
-                    "source": "eastmoney",
-                    "source_label": "东方财富行业板块动态 PE（实时接口）",
-                    "is_static": False}
-        except Exception:
-            return None
+    global _INDUSTRY_PE_LAST_DIAG
 
-    result = _cached_get(f"industry_pe_{stock_code}", fetch,
-                         validate_fn=lambda x: x is not None and x.get("pe"),
-                         source="eastmoney", ttl=3600, force=refresh)
-    if result and result.get("pe"):
+    def fetch():
+        global _INDUSTRY_PE_LAST_DIAG
+        res = _providers.call("eastmoney_industry_pe", stock_code)
+        prev = _INDUSTRY_PE_LAST_DIAG or {}
+        diag = {
+            "stock_code": stock_code,
+            "status": res.status,
+            "ok": res.ok(),
+            "error": res.error,
+            "steps_done": (res.extra or {}).get("steps_done"),
+            "notes": list(res.notes or []),
+            "elapsed_ms": round(res.elapsed_ms or 0.0, 1),
+            "at": time.time(),
+            # 本次恢复请求成功也要保留"上一轮缓存被拒"的事实，别让成功把它冲掉
+            "cache_rejected": bool(prev.get("cache_rejected")),
+        }
+        if prev.get("bad_pe") is not None:
+            diag["bad_pe"] = prev.get("bad_pe")
+        if res.status != "success" or not res.data:
+            _INDUSTRY_PE_LAST_DIAG = diag
+            return None
+        data = dict(res.data)
+        if not _industry_pe_sane(data):
+            diag["status"] = "invalid"
+            diag["reason"] = f"Provider 返回的 pe 不合理：{data.get('pe')!r}"
+            _INDUSTRY_PE_LAST_DIAG = diag
+            return None
+        data.update({"source": "eastmoney",
+                     "source_label": "东方财富行业板块动态 PE（实时接口）",
+                     "is_static": False})
+        diag["pe"] = data["pe"]
+        diag["industry"] = data.get("industry")
+        diag["bk_code"] = data.get("bk_code")
+        _INDUSTRY_PE_LAST_DIAG = diag
+        return data
+
+    key = f"industry_pe_{stock_code}"
+    trace = {}
+    result = _cached_get(key, fetch, validate_fn=_industry_pe_sane,
+                         source="eastmoney", ttl=3600, force=refresh, trace=trace)
+    if result is not None and not _industry_pe_sane(result):
+        # 缓存里躺着坏值（未归一化 / 非有限 / 结构坏）：只淘汰这一条，
+        # 且仅当它不是"本次刚抓的"时才给一次强制重抓——一次业务调用最多两条链。
+        global_diag = dict(_INDUSTRY_PE_LAST_DIAG or {})
+        global_diag.update({"status": "invalid_cache",
+                            "cache_rejected": True,
+                            "served_from": trace.get("served"),
+                            "bad_pe": (result or {}).get("pe") if isinstance(result, dict) else None,
+                            "reason": "缓存中的行业 PE 不合法（疑似未除以 100 或非有限值）"})
+        _INDUSTRY_PE_LAST_DIAG = global_diag
+        if trace.get("served") != "network":
+            _drop_industry_pe_cache(stock_code)
+            result = _cached_get(key, fetch, validate_fn=_industry_pe_sane,
+                                 source="eastmoney", ttl=3600, force=True)
+    if _industry_pe_sane(result):
         return result
     # 降级：静态映射表。⚠️ 只对表里有的股票生效；查不到就是 None，
     # 不再默认 25 倍——用"全行业默认倍数"顶替，等于把"不知道"伪装成一个具体估值。
@@ -1854,6 +1925,15 @@ def get_industry_pe(stock_code, refresh=False):
             "is_static": False,
             "asof": None,
             "reason": "没有真实行业 PE，不用默认倍数顶替"}
+
+
+def get_industry_pe_diagnostic():
+    """最近一次行业 PE 三步链结果（**排查用**，不是请求级状态）。
+
+    包含 status（success/empty/failed/invalid）、error.step、field、http_status。
+    S3-5B 要把它换成请求级 trace 之后再接页面，不得直接当页面状态源。
+    """
+    return dict(_INDUSTRY_PE_LAST_DIAG or {})
 
 
 def get_stock_valuation(stock_code, refresh=False, trace=None):
