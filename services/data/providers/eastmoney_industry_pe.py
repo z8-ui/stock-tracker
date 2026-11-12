@@ -92,9 +92,10 @@ STEP3_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
 #: 第 3 步 f9 的放大倍数（2274 → 22.74）。只在这里使用一次。
 F9_SCALE = 100
 
-#: 行业 PE 的合理性上界：超过它基本只可能是"没除以 100"的原始 f9。
-#: 只用于缓存有效性判断（data_service），不在这里改动任何数值。
-PE_SANE_MAX = 500.0
+# 注：这里**不再**定义"行业 PE 上限"。r1 曾用 PE_SANE_MAX=500 判缓存有效性，
+# 结果把合法的 550.01 也当成坏值（f9=55001）。有效性的正确做法是核对
+# pe 与 pe_raw/f9_scale 的口径是否一致（见 data_service._industry_pe_provenance_ok），
+# 而不是拿一个经验数字当接口合法性上界。
 
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

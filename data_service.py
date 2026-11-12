@@ -20,7 +20,6 @@ from market_calendar import load_calendar, is_trading_day
 
 # V2.1 S1：数据源访问开始走 Provider 体系（目前只搬了腾讯行情）
 from services.data import registry as _providers
-from services.data.providers.eastmoney_industry_pe import PE_SANE_MAX
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -1788,18 +1787,27 @@ def get_latest_financials(stock_code, refresh=False, trace=None):
 
 
 # ---- S3-5A：行业 PE 三步链的缓存有效性 + 最近一次诊断 ----------------------
-# Provider 保证"这次三步走完的 PE"是有限正数；但历史 _data_cache.json 里的
+# Provider 只保证"这次三步走完的 PE"合法；历史 _data_cache.json 或进程内存里的
 # industry_pe_{code} 条目没经过新 Provider，可能是：
 #   1) pe 为 NaN/Infinity（严格 JSON 序列化会炸）；
-#   2) 忘了 /100 的原始 f9（2274 当成 2274 倍，偏离度立刻变成 -98%）；
-#   3) 结构被改坏（pe 是字符串/布尔/list）。
-# 三种都按"无效缓存"处理：淘汰这条 industry_pe_{code} 后由 fn 重新抓一次，
-# 绝不把坏值当有效数据返回，也不修改全局缓存信封格式。
+#   2) 忘了 /100 的原始 f9 —— 但只在**能证明它不是合法高 PE**时才拒绝；
+#   3) 结构被改坏（pe 是字符串/布尔/None）。
+#
+# r2（GPT 复审三项必改）：
+#   - 分层校验、分层淘汰：哪层坏删哪层，绝不再"两层一起删"；
+#   - 非法内存必须在进入 _cached_get 的 SWR 之前摘掉，否则会"后台刷一次 + 同步再抓一次"；
+#   - 不再用"经验上界 500"判定新抓取的数据：Provider 返回的值自带 pe_raw/f9_scale，
+#     能证明它就是 f9/100，550.01 这种合法高 PE 必须原样保留。
 _INDUSTRY_PE_LAST_DIAG = {}
 
+#: 只用于**没有来源信息**的历史缓存：超过它且没有 pe_raw/f9_scale 佐证的值，
+#: 无法区分"真实高 PE"和"忘了除以 100"，按可疑处理（尝试重抓，不直接当动态值）。
+#: 新抓取的数据不走这个阈值 —— 它们有 pe_raw + f9_scale 可以自证。
+PE_LEGACY_SUSPICIOUS = 500.0
 
-def _industry_pe_sane(value):
-    """行业 PE 是否可用：dict + 有限正数 + 不超过合理上界（防未归一化的 f9）。"""
+
+def _industry_pe_value_ok(value):
+    """形状校验：dict + pe 是有限正数（**不设上限**）。"""
     if not isinstance(value, dict):
         return False
     pe = value.get("pe")
@@ -1809,22 +1817,66 @@ def _industry_pe_sane(value):
         num = float(pe)
     except (TypeError, ValueError):
         return False
-    if not math.isfinite(num):
-        return False
-    return 0 < num <= PE_SANE_MAX
+    return math.isfinite(num) and num > 0
 
 
-def _drop_industry_pe_cache(stock_code):
-    """只淘汰这一只股票的行业 PE 缓存（内存 + 文件），不动别的 key。
+def _industry_pe_provenance_ok(value):
+    """有 pe_raw/f9_scale 时，校验 pe 确实等于 pe_raw/scale。
 
-    为什么需要：industry_pe_{code} 的旧条目可能是"忘了 /100"的 2274，
-    或者 NaN/Infinity。这类值的形状是合法 dict、pe 也是数字，
-    光靠 Provider 校验拦不住——它们在写入缓存那天就已经是坏值。
-    这里按层删，另一只股票 / 其它 Provider 的缓存一概不碰。
+    返回 True/False；没有来源信息（旧格式缓存）返回 None —— 表示"无法证明"。
+    这一步是"550.01 合法"和"2274 可疑"能分开的关键：
+    新数据能自证口径，旧数据不能。
     """
+    raw, scale = value.get("pe_raw"), value.get("f9_scale")
+    if raw is None or scale is None:
+        return None
+    if isinstance(raw, bool) or isinstance(scale, bool):
+        return False
+    try:
+        raw_f, scale_f = float(raw), float(scale)
+        pe = float(value.get("pe"))
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(raw_f) and math.isfinite(scale_f) and math.isfinite(pe)):
+        return False
+    if scale_f <= 0:
+        return False
+    expected = raw_f / scale_f
+    return abs(expected - pe) <= max(0.01, abs(expected) * 1e-6)
+
+
+def _industry_pe_cache_problem(value):
+    """缓存条目有什么问题：""=可用，否则返回原因码（供诊断）。"""
+    if value is None:
+        return "absent"
+    if not _industry_pe_value_ok(value):
+        return "invalid_value"
+    prov = _industry_pe_provenance_ok(value)
+    if prov is False:
+        return "unit_mismatch"
+    if prov is None and float(value["pe"]) > PE_LEGACY_SUSPICIOUS:
+        return "legacy_unscaled_suspicious"
+    return ""
+
+
+def _industry_pe_cache_ok(value):
+    """缓存/新数据通用有效性（validate_fn 用）：形状 + 单位可自证。
+
+    注意：**没有 500 上界**。550.01 只要 pe_raw/f9_scale 自证一致就是合法值。
+    """
+    return _industry_pe_cache_problem(value) == ""
+
+
+def _drop_industry_pe_memory(stock_code):
+    """只淘汰这一只股票的内存条目（含该 key 的 _LAST_SUCCESS）。"""
     key = f"industry_pe_{stock_code}"
     _IN_MEMORY_CACHE.pop(key, None)
     _LAST_SUCCESS.pop(key, None)
+
+
+def _drop_industry_pe_file(stock_code):
+    """只淘汰 _data_cache.json 里的 industry_pe_{code}，不碰内存、不碰别的 key。"""
+    key = f"industry_pe_{stock_code}"
     try:
         with _CACHE_LOCK:
             cache = _load_cache()
@@ -1833,6 +1885,33 @@ def _drop_industry_pe_cache(stock_code):
                 _save_cache(cache)
     except Exception:
         pass
+
+
+def _industry_pe_memory_snapshot(stock_code):
+    """读内存条目：过校验才返回 (data, ts)，**不删、不改时间戳**。"""
+    entry = _IN_MEMORY_CACHE.get(f"industry_pe_{stock_code}")
+    if not isinstance(entry, dict):
+        return None, None
+    data, ts = entry.get("data"), entry.get("time")
+    if not _industry_pe_cache_ok(data):
+        return None, None
+    return data, ts
+
+
+def _industry_pe_memory_fallback(stock_code):
+    """把合法内存包装成降级数据：保留原始抓取时间，明确标 stale + 来源 memory。"""
+    data, ts = _industry_pe_memory_snapshot(stock_code)
+    if not data:
+        return None
+    out = dict(data)
+    out["_asof"] = ts
+    out["_asof_known"] = ts is not None
+    out["_age_sec"] = round(time.time() - ts, 1) if ts else None
+    out["_stale"] = True
+    out["_stale_reason"] = "非本次网络结果（缓存回退）"
+    out["_fallback"] = "memory"
+    out["_source"] = "eastmoney"
+    return out
 
 
 def get_industry_pe(stock_code, refresh=False):
@@ -1847,13 +1926,24 @@ def get_industry_pe(stock_code, refresh=False):
     每一步失败原因（step / reason / field / http_status）在 ProviderResult.error；
     最近一次结果另存 _INDUSTRY_PE_LAST_DIAG，**仅供排查**，不是请求级状态源。
 
+    缓存分三层看待（r2）：
+      1. 进 _cached_get 之前先检查内存：非法内存直接摘掉，**不让它成为 SWR 的旧值**，
+         这样"过期坏内存"不会既触发后台刷新、又触发同步重抓（一次业务调用最多一次上游）。
+      2. 返回值的来源由 trace[served] 决定：来自内存/文件且不合格 → 只淘汰那一层。
+      3. 淘汰后：有合法内存就安全回退（保留原始 _asof、标 _stale）；没有才做一次有界重抓。
+
     失败降级到 INDUSTRY_PE_MAP 静态表；**表里没有就是 None**（不再默认 25 倍）。
     返回值带 source/source_label/is_static，页面必须把静态值标成"参考值"。
     """
     global _INDUSTRY_PE_LAST_DIAG
+    # 每次业务调用从空开始：诊断只描述"这一次"，不继承上一次的 problem/layer
+    _INDUSTRY_PE_LAST_DIAG = {}
+    key = f"industry_pe_{stock_code}"
+    attempts = {"n": 0}          # 本次业务调用里真正打到 Provider 的次数（有界证明）
 
     def fetch():
         global _INDUSTRY_PE_LAST_DIAG
+        attempts["n"] += 1
         res = _providers.call("eastmoney_industry_pe", stock_code)
         prev = _INDUSTRY_PE_LAST_DIAG or {}
         diag = {
@@ -1870,13 +1960,17 @@ def get_industry_pe(stock_code, refresh=False):
         }
         if prev.get("bad_pe") is not None:
             diag["bad_pe"] = prev.get("bad_pe")
+        if prev.get("problem"):
+            diag["problem"] = prev.get("problem")
+            diag["layer"] = prev.get("layer")
         if res.status != "success" or not res.data:
             _INDUSTRY_PE_LAST_DIAG = diag
             return None
         data = dict(res.data)
-        if not _industry_pe_sane(data):
+        problem = _industry_pe_cache_problem(data)
+        if problem:
             diag["status"] = "invalid"
-            diag["reason"] = f"Provider 返回的 pe 不合理：{data.get('pe')!r}"
+            diag["reason"] = f"Provider 返回的 pe 不可用（{problem}）：{data.get('pe')!r}"
             _INDUSTRY_PE_LAST_DIAG = diag
             return None
         data.update({"source": "eastmoney",
@@ -1888,25 +1982,77 @@ def get_industry_pe(stock_code, refresh=False):
         _INDUSTRY_PE_LAST_DIAG = diag
         return data
 
-    key = f"industry_pe_{stock_code}"
+    # ① 进缓存层之前：非法/可疑内存必须先摘掉，避免 SWR 拿坏值当"旧数据"
+    mem_entry = _IN_MEMORY_CACHE.get(key)
+    if isinstance(mem_entry, dict):
+        mem_problem = _industry_pe_cache_problem(mem_entry.get("data"))
+        if mem_problem:
+            _drop_industry_pe_memory(stock_code)
+            _INDUSTRY_PE_LAST_DIAG = {
+                "stock_code": stock_code, "status": "invalid_cache",
+                "cache_rejected": True, "layer": "memory", "problem": mem_problem,
+                "bad_pe": (mem_entry.get("data") or {}).get("pe")
+                if isinstance(mem_entry.get("data"), dict) else None,
+                "reason": "内存行业 PE 缓存不可用，已在进入缓存层前摘除",
+                "at": time.time(),
+            }
+
     trace = {}
-    result = _cached_get(key, fetch, validate_fn=_industry_pe_sane,
+    result = _cached_get(key, fetch, validate_fn=_industry_pe_cache_ok,
                          source="eastmoney", ttl=3600, force=refresh, trace=trace)
-    if result is not None and not _industry_pe_sane(result):
-        # 缓存里躺着坏值（未归一化 / 非有限 / 结构坏）：只淘汰这一条，
-        # 且仅当它不是"本次刚抓的"时才给一次强制重抓——一次业务调用最多两条链。
-        global_diag = dict(_INDUSTRY_PE_LAST_DIAG or {})
-        global_diag.update({"status": "invalid_cache",
-                            "cache_rejected": True,
-                            "served_from": trace.get("served"),
-                            "bad_pe": (result or {}).get("pe") if isinstance(result, dict) else None,
-                            "reason": "缓存中的行业 PE 不合法（疑似未除以 100 或非有限值）"})
-        _INDUSTRY_PE_LAST_DIAG = global_diag
-        if trace.get("served") != "network":
-            _drop_industry_pe_cache(stock_code)
-            result = _cached_get(key, fetch, validate_fn=_industry_pe_sane,
-                                 source="eastmoney", ttl=3600, force=True)
-    if _industry_pe_sane(result):
+    problem = _industry_pe_cache_problem(result)
+    served = trace.get("served")
+
+    if problem and problem != "absent":
+        # ② 只淘汰实际返回的那一层；网络刚抓到的值不删缓存（问题在解析，不在缓存）
+        if served in ("memory", "stale"):
+            _drop_industry_pe_memory(stock_code)
+            layer = "memory"
+        elif served in ("file", "file_fallback"):
+            _drop_industry_pe_file(stock_code)
+            layer = "file"
+        else:
+            layer = "network" if served == "network" else "none"
+        prev = _INDUSTRY_PE_LAST_DIAG or {}
+        prev.update({"status": "invalid_cache", "cache_rejected": True, "layer": layer,
+                     "problem": problem, "served_from": served,
+                     "bad_pe": result.get("pe") if isinstance(result, dict) else None,
+                     "reason": "行业 PE 缓存不可用（分层淘汰）"})
+        _INDUSTRY_PE_LAST_DIAG = prev
+
+        if layer == "file":
+            # 文件坏了：内存里若还有合法值，直接安全回退，不再额外打上游
+            fallback = _industry_pe_memory_fallback(stock_code)
+            if fallback:
+                _INDUSTRY_PE_LAST_DIAG["fallback"] = "memory"
+                return fallback
+            # 只有"这次还没打过上游"时才允许一次有界重抓；否则会变成双请求
+            result = None if (refresh or attempts["n"] > 0) else _cached_get(
+                key, fetch, validate_fn=_industry_pe_cache_ok,
+                source="eastmoney", ttl=3600, force=True)
+            if _industry_pe_cache_problem(result):
+                result = None
+        elif layer == "memory":
+            # 内存坏了：已摘除；本次若已经打过上游（refresh / 同步重抓），不再二次请求
+            if refresh or attempts["n"] > 0:
+                result = _industry_pe_memory_fallback(stock_code)
+            else:
+                result = _cached_get(key, fetch, validate_fn=_industry_pe_cache_ok,
+                                     source="eastmoney", ttl=3600, force=True)
+                if _industry_pe_cache_problem(result):
+                    result = _industry_pe_memory_fallback(stock_code)
+        else:
+            result = None
+
+    if _industry_pe_cache_ok(result):
+        diag = dict(_INDUSTRY_PE_LAST_DIAG or {})
+        diag.setdefault("stock_code", stock_code)
+        if not diag.get("status"):
+            diag["status"] = "cache_hit"
+        diag["served_from"] = trace.get("served")
+        diag["pe"] = result.get("pe")
+        diag.setdefault("is_static", False)
+        _INDUSTRY_PE_LAST_DIAG = diag
         return result
     # 降级：静态映射表。⚠️ 只对表里有的股票生效；查不到就是 None，
     # 不再默认 25 倍——用"全行业默认倍数"顶替，等于把"不知道"伪装成一个具体估值。
@@ -1930,8 +2076,8 @@ def get_industry_pe(stock_code, refresh=False):
 def get_industry_pe_diagnostic():
     """最近一次行业 PE 三步链结果（**排查用**，不是请求级状态）。
 
-    包含 status（success/empty/failed/invalid）、error.step、field、http_status。
-    S3-5B 要把它换成请求级 trace 之后再接页面，不得直接当页面状态源。
+    包含 status（success/empty/failed/invalid_cache）、error.step、field、http_status、
+    layer（memory/file/network）与 problem。S3-5B 要把它换成请求级 trace 之后再接页面。
     """
     return dict(_INDUSTRY_PE_LAST_DIAG or {})
 

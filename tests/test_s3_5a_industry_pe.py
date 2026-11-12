@@ -648,3 +648,381 @@ class TestE_CacheAndBusiness(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ==================================================== F. 缓存交叉矩阵（r2）
+class _CacheHarness:
+    """真实 data_service.get_industry_pe + 受控的三层缓存环境。
+
+    只替换 IO 与时钟，不替换业务函数：
+      - _load_cache/_save_cache/_cache_update 用内存字典模拟 _data_cache.json；
+      - _market_status 指定交易时段；
+      - _spawn_refresh 同步执行并记录（用 Event 证明被调用，不靠 sleep）。
+    """
+
+    def __init__(self, case, memory=None, file=None, trading=True):
+        self.case = case
+        self.file = dict(file or {})
+        self.refreshes = []
+        self.refresh_barrier = __import__("threading").Event()
+        self.saved = 0
+
+        def load():
+            return dict(self.file)
+
+        def save(cache_dict):
+            self.file.clear()
+            self.file.update(cache_dict)
+            self.saved += 1
+            return True
+
+        def update(key, value, fetched_at, meta=None, drop_meta=False):
+            self.file[key] = {"__data": value, "fetched_at": fetched_at}
+            self.saved += 1
+            return True
+
+        def spawn(cache_key, fetcher, validate_fn, meta_fn=None):
+            self.refreshes.append(cache_key)
+            value = fetcher()
+            if value is not None and (validate_fn is None or validate_fn(value)):
+                now = ds.time.time()
+                ds._IN_MEMORY_CACHE[cache_key] = {"data": value, "time": now}
+                ds._LAST_SUCCESS[cache_key] = now
+                self.file[cache_key] = {"__data": value, "fetched_at": now}
+            self.refresh_barrier.set()
+
+        self._patches = [
+            mock.patch.object(ds, "_load_cache", side_effect=load),
+            mock.patch.object(ds, "_save_cache", side_effect=save),
+            mock.patch.object(ds, "_cache_update", side_effect=update),
+            mock.patch.object(ds, "_market_status",
+                              return_value=(("交易中", True) if trading else ("已收盘", False))),
+            mock.patch.object(ds, "_spawn_refresh", side_effect=spawn),
+        ]
+        for p in self._patches:
+            p.start()
+            case.addCleanup(p.stop)
+
+        for k in list(ds._IN_MEMORY_CACHE):
+            if k.startswith("industry_pe_"):
+                ds._IN_MEMORY_CACHE.pop(k, None)
+                ds._LAST_SUCCESS.pop(k, None)
+        case.addCleanup(self.cleanup)
+        if memory is not None:
+            ds._IN_MEMORY_CACHE["industry_pe_600519"] = memory
+
+    def cleanup(self):
+        for k in list(ds._IN_MEMORY_CACHE):
+            if k.startswith("industry_pe_"):
+                ds._IN_MEMORY_CACHE.pop(k, None)
+                ds._LAST_SUCCESS.pop(k, None)
+
+
+def _good(pe=22.74, ts=None, **extra):
+    d = {"pe": pe, "industry": "白酒Ⅱ", "source": "eastmoney",
+         "source_label": "东方财富行业板块动态 PE（实时接口）", "is_static": False}
+    d.update(extra)
+    return d
+
+
+def _file_entry(payload, fetched_at=None):
+    return {"__data": payload, "fetched_at": fetched_at}
+
+
+class TestF_CacheLayerMatrix(unittest.TestCase):
+    """GPT 要求的 10 行缓存交叉矩阵 + 分层淘汰 + 有界请求。"""
+
+    def _provider(self, counter, result=None, fail=False):
+        """计数版 Provider：返回成功数据或 failed。"""
+        def call(name, *args, **kwargs):
+            counter["n"] += 1
+            from services.data.base import ProviderResult
+            if fail:
+                return ProviderResult(None, "eastmoney_industry_pe", "failed", "", ds.time.time(),
+                                      False, {"step": 3, "message": "mock failed"})
+            data = dict(result or _good(pe_raw=2274, f9_scale=100, industry="白酒Ⅱ",
+                                        bk_code="BK1277", pe=22.74))
+            return ProviderResult(data, "eastmoney_industry_pe", "success", "", ds.time.time(), False, None)
+        return mock.patch.object(ds._providers, "call", side_effect=call)
+
+    # 1) 坏内存 + 好文件 + 交易中 + failed
+    def test_f1_bad_memory_good_file_trading_failed(self):
+        old_ts = ds.time.time() - 7200
+        h = _CacheHarness(self, memory={"data": _good(float("inf")), "time": ds.time.time()},
+                          file={"industry_pe_600519": _file_entry(_good(22.74), old_ts)},
+                          trading=True)
+        counter = {"n": 0}
+        with self._provider(counter, fail=True):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 22.74, "合法文件必须被使用")
+        self.assertFalse(out["is_static"])
+        self.assertEqual(counter["n"], 1, "只允许一次 Provider 调用")
+        self.assertNotIn("industry_pe_600519", ds._IN_MEMORY_CACHE, "非法内存应被淘汰")
+        self.assertIn("industry_pe_600519", h.file, "合法文件不得被误删")
+        self.assertFalse(out.get("_fallback") == "network")
+        self.assertAlmostEqual(out["_asof"], old_ts, places=3, msg="必须保留文件原始抓取时间")
+        self.assertTrue(out["_stale"])
+
+    # 2) 好内存 + 坏文件 + 休市 + failed
+    def test_f2_good_memory_bad_file_closed_failed(self):
+        mem_ts = ds.time.time() - 3600 * 5
+        h = _CacheHarness(self, memory={"data": _good(22.74), "time": mem_ts},
+                          file={"industry_pe_600519": _file_entry(_good(float("inf")), ds.time.time())},
+                          trading=False)
+        counter = {"n": 0}
+        with self._provider(counter, fail=True):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 22.74, "合法内存必须能安全回退，而不是掉到静态 35")
+        self.assertFalse(out["is_static"])
+        self.assertEqual(out.get("_fallback"), "memory")
+        self.assertTrue(out["_stale"])
+        self.assertAlmostEqual(out["_asof"], mem_ts, places=3)
+        self.assertIn("industry_pe_600519", ds._IN_MEMORY_CACHE, "合法内存不得被误删")
+        self.assertNotIn("industry_pe_600519", h.file, "非法文件应被淘汰")
+        self.assertEqual(counter["n"], 0, "休市已有合法内存时不应再打上游")
+
+    # 3) 两层都坏 + 交易中 + failed
+    def test_f3_both_bad_static(self):
+        h = _CacheHarness(self, memory={"data": _good(float("nan")), "time": ds.time.time()},
+                          file={"industry_pe_600519": _file_entry(_good(float("inf")), ds.time.time())},
+                          trading=True)
+        counter = {"n": 0}
+        with self._provider(counter, fail=True):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 35)
+        self.assertTrue(out["is_static"])
+        self.assertEqual(counter["n"], 1, "坏内存被摘除后只应有一次同步重抓")
+        self.assertNotIn("industry_pe_600519", ds._IN_MEMORY_CACHE)
+        self.assertNotIn("industry_pe_600519", h.file)
+        json.dumps(out, ensure_ascii=False, allow_nan=False)
+
+    # 4) 两层都好 + 休市 + 不请求
+    def test_f4_both_good_closed_file_priority(self):
+        mem_ts, file_ts = ds.time.time() - 60, ds.time.time() - 300
+        h = _CacheHarness(self, memory={"data": _good(20.0), "time": mem_ts},
+                          file={"industry_pe_600519": _file_entry(_good(21.5), file_ts)},
+                          trading=False)
+        counter = {"n": 0}
+        with self._provider(counter, fail=True):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 21.5, "休市仍以文件快照为优先（行为不变）")
+        self.assertAlmostEqual(out["_asof"], file_ts, places=3)
+        self.assertEqual(counter["n"], 0)
+
+    # 5) 好且过期内存 + 好文件 + 交易中 + success → 正常 SWR
+    def test_f5_expired_good_memory_normal_swr(self):
+        old_ts = ds.time.time() - 3600 * 2
+        h = _CacheHarness(self, memory={"data": _good(20.0), "time": old_ts},
+                          file={"industry_pe_600519": _file_entry(_good(21.5), old_ts)},
+                          trading=True)
+        counter = {"n": 0}
+        with self._provider(counter):
+            out = ds.get_industry_pe("600519")
+            self.assertTrue(h.refresh_barrier.wait(2), "过期合法内存必须触发后台 SWR")
+            again = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 20.0, "SWR 先返回旧值")
+        self.assertEqual(counter["n"], 1, "后台刷新只允许一次 Provider 调用")
+        self.assertEqual(h.refreshes, ["industry_pe_600519"])
+        self.assertEqual(again["pe"], 22.74, "刷新后的新值应可供下一次请求使用")
+        self.assertEqual(counter["n"], 1, "第二次请求命中刷新后的缓存，不再打上游")
+
+    # 6) 坏且过期内存 + 无文件 + 交易中 + failed → 不得双请求
+    def test_f6_expired_bad_memory_no_double_fetch(self):
+        old_ts = ds.time.time() - 3600 * 2
+        h = _CacheHarness(self, memory={"data": _good(float("inf")), "time": old_ts},
+                          file={}, trading=True)
+        counter = {"n": 0}
+        with self._provider(counter, fail=True):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 35)
+        self.assertEqual(counter["n"], 1, "过期坏内存不得既 SWR 又同步重抓")
+        self.assertEqual(h.refreshes, [], "坏内存不允许作为 SWR 旧值")
+
+    # 7) 坏内存 + 好文件 + 上游 success
+    def test_f7_recover_real_value(self):
+        _CacheHarness(self, memory={"data": _good(float("inf")), "time": ds.time.time()},
+                      file={"industry_pe_600519": _file_entry(_good(22.74), ds.time.time() - 30)},
+                      trading=True)
+        counter = {"n": 0}
+        with self._provider(counter, result=_good(23.5, pe_raw=2350, f9_scale=100)):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 23.5, "恢复时应返回真实动态 PE，而不是静态值")
+        self.assertFalse(out["is_static"])
+        self.assertTrue(ds.get_industry_pe_diagnostic().get("cache_rejected"))
+
+    # 8) 好内存 + 坏文件 + success
+    def test_f8_good_memory_bad_file_success_no_misdelete(self):
+        _CacheHarness(self, memory={"data": _good(20.0), "time": ds.time.time() - 60},
+                      file={"industry_pe_600519": _file_entry(_good("22.74"), ds.time.time())},
+                      trading=True)
+        counter = {"n": 0}
+        with self._provider(counter):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 20.0, "交易时段有效内存直接命中，行为不变")
+        self.assertEqual(counter["n"], 0, "内存命中不增加上游请求")
+        self.assertIn("industry_pe_600519", ds._IN_MEMORY_CACHE)
+
+    # 9) 好内存 + 坏文件 + refresh=True + failed
+    def test_f9_refresh_failed_memory_fallback(self):
+        mem_ts = ds.time.time() - 600
+        _CacheHarness(self, memory={"data": _good(22.74), "time": mem_ts},
+                      file={"industry_pe_600519": _file_entry(_good(float("inf")), ds.time.time())},
+                      trading=True)
+        counter = {"n": 0}
+        with self._provider(counter, fail=True):
+            out = ds.get_industry_pe("600519", refresh=True)
+        self.assertEqual(out["pe"], 22.74, "refresh 失败不能掉到静态 35")
+        self.assertEqual(out.get("_fallback"), "memory")
+        self.assertAlmostEqual(out["_asof"], mem_ts, places=3)
+        self.assertEqual(counter["n"], 1, "refresh 已抓过一次，不得再二次抓")
+
+    # 10) 无缓存 + failed
+    def test_f10_no_cache(self):
+        _CacheHarness(self, memory=None, file={}, trading=True)
+        counter = {"n": 0}
+        with self._provider(counter, fail=True):
+            hit = ds.get_industry_pe("600519")
+            miss = ds.get_industry_pe("600000")
+        self.assertEqual(hit["pe"], 35)
+        self.assertTrue(hit["is_static"])
+        self.assertIsNone(miss["pe"])
+        self.assertEqual(miss["source"], "unavailable")
+        self.assertEqual(counter["n"], 2)
+
+    # 11) 不影响其它 key
+    def test_f11_other_keys_untouched(self):
+        h = _CacheHarness(self, memory={"data": _good(float("inf")), "time": ds.time.time()},
+                          file={"industry_pe_600519": _file_entry(_good(float("inf")), ds.time.time()),
+                                "fin_600519": _file_entry({"eps": 51.53}, 123),
+                                "sector_flow": _file_entry({"dates": ["x"]}, 456),
+                                "__data_meta__": _file_entry({"k": "v"}, 789)},
+                          trading=True)
+        counter = {"n": 0}
+        with self._provider(counter, fail=True):
+            ds.get_industry_pe("600519")
+        for key in ("fin_600519", "sector_flow", "__data_meta__"):
+            self.assertIn(key, h.file, f"{key} 不应被行业 PE 的清理波及")
+
+    # 12) 静态值不入动态缓存
+    def test_f12_static_never_cached(self):
+        h = _CacheHarness(self, memory=None, file={}, trading=True)
+        counter = {"n": 0}
+        with self._provider(counter, fail=True):
+            ds.get_industry_pe("600519")
+        self.assertNotIn("industry_pe_600519", ds._IN_MEMORY_CACHE)
+        self.assertNotIn("industry_pe_600519", h.file)
+
+
+# ======================================== G. 高 PE 与来源可证明性（r2）
+class TestG_HighPeAndProvenance(unittest.TestCase):
+    def setUp(self):
+        isolate_caches(self)
+
+    def _provider(self, counter, f9, fail=False):
+        def call(name, *args, **kwargs):
+            counter["n"] += 1
+            from services.data.base import ProviderResult
+            if fail:
+                return ProviderResult(None, "eastmoney_industry_pe", "failed", "",
+                                      ds.time.time(), False, {"step": 3})
+            data = {"pe": round(f9 / 100, 2), "pe_raw": f9, "f9_scale": 100,
+                    "industry": "白酒Ⅱ", "bk_code": "BK1277",
+                    "source": "eastmoney",
+                    "source_label": "东方财富行业板块动态 PE（实时接口）",
+                    "is_static": False}
+            return ProviderResult(data, "eastmoney_industry_pe", "success", "",
+                                  ds.time.time(), False, None)
+        return mock.patch.object(ds._providers, "call", side_effect=call)
+
+    def test_g1_provider_2274(self):
+        res, _ = run_chain()
+        self.assertEqual(res.data["pe"], 22.74)
+        self.assertEqual(res.data["pe"], res.data["pe_raw"] / 100)
+
+    def test_g2_provider_55001_is_legal(self):
+        res, _ = run_chain(step3=_Resp(payload_step3(55001)))
+        self.assertEqual(res.status, "success", "550.01 必须解析成功")
+        self.assertEqual(res.data["pe"], 550.01)
+
+    def test_g3_high_pe_not_replaced_by_static(self):
+        counter = {"n": 0}
+        with self._provider(counter, 55001):
+            out = ds.get_industry_pe("600519")       # 600519 有静态 35
+        self.assertEqual(out["pe"], 550.01, "合法高 PE 不得被静态参考替换")
+        self.assertFalse(out["is_static"])
+        self.assertEqual(out["source"], "eastmoney")
+
+    def test_g4_high_pe_no_static_stock(self):
+        counter = {"n": 0}
+        with self._provider(counter, 55001):
+            out = ds.get_industry_pe("600000")       # 无静态表
+        self.assertEqual(out["pe"], 550.01)
+        self.assertFalse(out["is_static"])
+
+    def test_g5_legacy_2274_suspicious_refetch(self):
+        ds._IN_MEMORY_CACHE["industry_pe_600519"] = {
+            "data": _good(2274), "time": ds.time.time()}
+        counter = {"n": 0}
+        with self._provider(counter, 2222):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 22.22, "可疑旧值应重抓，而不是直接用 2274")
+        self.assertEqual(counter["n"], 1)
+        diag = ds.get_industry_pe_diagnostic()
+        self.assertEqual(diag.get("problem"), "legacy_unscaled_suspicious")
+        self.assertEqual(diag.get("bad_pe"), 2274)
+
+    def test_g6_legacy_2274_upstream_failed_not_returned(self):
+        ds._IN_MEMORY_CACHE["industry_pe_600519"] = {
+            "data": _good(2274), "time": ds.time.time()}
+        counter = {"n": 0}
+        with self._provider(counter, 0, fail=True):
+            out = ds.get_industry_pe("600519")
+        self.assertNotEqual(out["pe"], 2274, "可疑旧值绝不能当动态 PE 返回")
+        self.assertTrue(out["is_static"])
+        self.assertEqual(out["pe"], 35)
+        self.assertEqual(counter["n"], 1)
+
+    def test_g7_legacy_22_74_still_readable(self):
+        ds._IN_MEMORY_CACHE["industry_pe_600519"] = {
+            "data": _good(22.74), "time": ds.time.time() - 60}
+        counter = {"n": 0}
+        with self._provider(counter, 0):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 22.74)
+        self.assertEqual(counter["n"], 0, "旧格式合法值不应触发重抓")
+
+    def test_g8_new_format_high_pe_cache_ok(self):
+        ds._IN_MEMORY_CACHE["industry_pe_600519"] = {
+            "data": _good(550.01, pe_raw=55001, f9_scale=100), "time": ds.time.time() - 60}
+        counter = {"n": 0}
+        with self._provider(counter, 0):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 550.01)
+        self.assertEqual(counter["n"], 0, "能自证口径的高 PE 缓存不需要重抓")
+
+    def test_g9_consistent_large_value_accepted(self):
+        ds._IN_MEMORY_CACHE["industry_pe_600519"] = {
+            "data": _good(2274.0, pe_raw=227400, f9_scale=100), "time": ds.time.time() - 60}
+        counter = {"n": 0}
+        with self._provider(counter, 0):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 2274.0, "pe_raw/scale 自证一致就应接受，不按经验阈值拒绝")
+
+    def test_g10_unit_mismatch_cache_rejected(self):
+        ds._IN_MEMORY_CACHE["industry_pe_600519"] = {
+            "data": _good(2274.0, pe_raw=2274, f9_scale=100), "time": ds.time.time() - 60}
+        counter = {"n": 0}
+        with self._provider(counter, 2222):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 22.22)
+        self.assertEqual(counter["n"], 1)
+        self.assertEqual(ds.get_industry_pe_diagnostic().get("problem"), "unit_mismatch")
+
+    def test_g11_dynamic_equals_raw_over_100(self):
+        for f9 in (2274, 55001, 1):
+            with self.subTest(f9=f9):
+                counter = {"n": 0}
+                ds._IN_MEMORY_CACHE.pop("industry_pe_600519", None)
+                with self._provider(counter, f9):
+                    out = ds.get_industry_pe("600519")
+                self.assertAlmostEqual(out["pe"], round(f9 / 100, 2), places=2)
