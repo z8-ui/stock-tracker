@@ -91,10 +91,27 @@ def _good(pe=22.74, **extra):
     return d
 
 
+_TRUE_PROVIDER_CALL = ds._providers.call
+_TRUE_CACHED_GET = ds._cached_get
+
+
+def heal_module_globals():
+    """把被别的用例漏下的 Mock 换回真实方法。
+
+    这类泄漏不是生产 bug，但一旦发生，后面所有用例都会拿到假 Provider，
+    报出来的错（静态 35、缓存不写入）和真正的问题完全无关，排查成本极高。
+    """
+    if isinstance(ds._providers.call, mock.Mock):
+        ds._providers.call = _TRUE_PROVIDER_CALL
+    if isinstance(ds._cached_get, mock.Mock):
+        ds._cached_get = _TRUE_CACHED_GET
+
+
 class Base(unittest.TestCase):
     """隔离 _data_cache.json、交易时段与内存缓存。"""
 
     def setUp(self):
+        heal_module_globals()
         self.file_cache = {}
         self.saved = 0
 
@@ -123,6 +140,7 @@ class Base(unittest.TestCase):
             self.addCleanup(p.stop)
         self.clear_mem()
         self.addCleanup(self.clear_mem)
+        self.sync_swr()          # 必须晚于 Base 的缓存 patch，早于用例自己的 controlled_swr
 
     def clear_mem(self):
         # 单飞标记与内存缓存一样是进程级状态：测试之间必须清干净，否则
@@ -140,6 +158,19 @@ class Base(unittest.TestCase):
         self._patches[3] = mock.patch.object(ds, "_market_status",
                                              return_value=("已收盘", False))
         self._patches[3].start()
+
+    def sync_swr(self):
+        """默认把所有后台 SWR 变成同步执行：测试进程里不留活线程。"""
+        def spawn(cache_key, fetcher, validate_fn, meta_fn=None):
+            value = fetcher()
+            if value is not None and (validate_fn is None or validate_fn(value)):
+                ts = time.time()
+                ds._IN_MEMORY_CACHE[cache_key] = {"data": value, "time": ts}
+                ds._LAST_SUCCESS[cache_key] = ts
+                ds._cache_update(cache_key, value, ts)
+        patcher = mock.patch.object(ds, "_spawn_refresh", side_effect=spawn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def controlled_swr(self):
         """把 _spawn_refresh 换成"我们持有线程"的版本：可 join，不靠 sleep 碰运气。
@@ -627,14 +658,29 @@ class TestC_ApiPassThrough(Base):
         self.assertEqual(st["pe"], chart["industry_pe"])
 
     def test_c02_valuation_refresh_single_chain(self):
+        """refresh=1 只能调一次行业 PE Provider（一组三步链），不能图表+偏离度各来一组。
+
+        直接数 Provider 调用：数 HTTP URL 会把 F10 的 push2 请求也算进来，
+        也会被别的用例遗留的后台线程干扰，不是这条断言的语义。
+        """
+        counter = {"industry": 0}
+        original = ds._providers.call
+
+        def counting(name, *args, **kwargs):
+            if name == "eastmoney_industry_pe":
+                counter["industry"] += 1
+            return original(name, *args, **kwargs)
+
         p, calls = self.provider()
-        with p:
+        with p, mock.patch.object(ds._providers, "call", side_effect=counting):
             code, body = self._get("/api/valuation?code=600519&refresh=1")
         self.assertEqual(code, 200)
-        ind_calls = [u for u in calls if "push2.eastmoney.com" in u or "searchapi.eastmoney.com" in u]
-        self.assertEqual(len(ind_calls), 3,
-                         "refresh=1 只能执行一组行业 PE 三步链（3 个请求），不能 6 个；"
-                         "第 4 个请求属于 F10 财报，是另一条链")
+        self.assertEqual(counter["industry"], 1,
+                         "refresh=1 只能执行一组行业 PE 三步链；2 表示图表和偏离度各抓了一次")
+        # 只做"至少走了三步"的弱断言：同一域名下还有别的 Provider（行情/板块）的请求，
+        # 精确数 URL 会被它们干扰；真正的"只有一组三步链"由上面的 Provider 调用次数证明。
+        ind_http = [u for u in calls if "push2.eastmoney.com" in u or "searchapi.eastmoney.com" in u]
+        self.assertGreaterEqual(len(ind_http), 3, "一组三步链至少要发 3 个请求")
         st = body["data"]["industry_pe_status"]
         self.assertEqual(st["served_from"], "network")
         self.assertEqual(body["data"]["industry_pe"], 22.74)

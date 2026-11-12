@@ -170,9 +170,31 @@ def legacy_chain(raw1, raw2, raw3):
     return round(pe / 100, 2)
 
 
+_TRUE_PROVIDER_CALL = ds._providers.call
+_TRUE_CACHED_GET = ds._cached_get
+
+
 def isolate_caches(testcase):
-    """把 data_service 的缓存与交易时段状态隔离成本测试专用。"""
+    """把 data_service 的缓存与交易时段状态隔离成本测试专用。
+
+    另外把被别的用例漏下的 Mock 换回真实方法，并让后台 SWR 同步执行：
+    测试进程里不留活线程，避免"下一个用例被上一轮的后台刷新打中"。
+    """
+    if isinstance(ds._providers.call, mock.Mock):
+        ds._providers.call = _TRUE_PROVIDER_CALL
+    if isinstance(ds._cached_get, mock.Mock):
+        ds._cached_get = _TRUE_CACHED_GET
+
+    def sync_spawn(cache_key, fetcher, validate_fn, meta_fn=None):
+        value = fetcher()
+        if value is not None and (validate_fn is None or validate_fn(value)):
+            ts = ds.time.time()
+            ds._IN_MEMORY_CACHE[cache_key] = {"data": value, "time": ts}
+            ds._LAST_SUCCESS[cache_key] = ts
+            ds._cache_update(cache_key, value, ts)
+
     testcase._patches = [
+        mock.patch.object(ds, "_spawn_refresh", side_effect=sync_spawn),
         mock.patch.object(ds, "_load_cache", return_value={}),
         mock.patch.object(ds, "_save_cache", return_value=True),
         mock.patch.object(ds, "_cache_update", return_value=True),
