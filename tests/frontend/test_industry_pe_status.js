@@ -58,7 +58,7 @@ checkTrue('refresh failed 不是实时', fb1.kind !== 'live');
 
 // 4. 上游 empty → 旧缓存（与 failed 文案必须不同）
 const fb2 = st.view({fetch_status: 'empty', served_from: 'file_fallback', failed_step: 3});
-check('empty fallback message', fb2.message, '本次未返回行业 PE，当前展示旧缓存（行业 PE 获取失败（第 3 步））');
+check('empty fallback message', fb2.message, '本次未返回行业 PE，当前展示旧缓存（上游未返回行业 PE 数据（第 3 步））');
 checkTrue('empty 与 failed 文案不同', fb2.message !== fb1.message);
 
 // 5. 三个步骤的失败文案
@@ -94,6 +94,42 @@ checkTrue('valuation.js 显示旧缓存抓取时间', valSrc.indexOf('peAsofTxt'
 
 const baseSrc = fs.readFileSync(BASE_HTML, 'utf8');
 checkTrue('base.html 引入 industry_pe_status.js', baseSrc.indexOf('/static/js/industry_pe_status.js') >= 0);
+
+// 11. empty / failed × 三步 × 三种来源 的完整文案矩阵（r3）
+const EMPTY_TXT = {1: '上游未返回行业分类', 2: '上游未匹配到行业板块', 3: '上游未返回行业 PE 数据'};
+const FAILED_TXT = {1: '行业分类查询失败', 2: '行业板块匹配失败', 3: '行业 PE 获取失败'};
+
+for (const step of [1, 2, 3]) {
+    for (const fetch of ['empty', 'failed']) {
+        for (const served of ['static_map', 'memory_fallback', 'file_fallback', 'none']) {
+            const v = st.view({fetch_status: fetch, served_from: served, failed_step: step,
+                               field: 'f127', http_status: 500,
+                               is_static: served === 'static_map'});
+            const label = `${fetch}/${served}/step${step}`;
+            const want = (fetch === 'empty') ? EMPTY_TXT[step] : FAILED_TXT[step];
+            checkTrue(`${label} 带上正确的步骤口径`, v.message.indexOf(want) >= 0);
+            if (fetch === 'empty') {
+                checkTrue(`${label} empty 不出现"失败"`,
+                          !/失败/.test(v.message) && !/失败/.test(v.step));
+            } else {
+                checkTrue(`${label} failed 明确写失败`, /失败/.test(v.message));
+            }
+            if (served === 'static_map') {
+                checkTrue(`${label} 静态参考带人工/非实时`,
+                          v.message.indexOf('人工静态参考') >= 0 && v.message.indexOf('非实时') >= 0);
+            }
+            if (served === 'memory_fallback' || served === 'file_fallback') {
+                checkTrue(`${label} 回退文案区分 empty/failed`,
+                          fetch === 'empty' ? v.message.indexOf('未返回') >= 0
+                                            : v.message.indexOf('刷新失败') >= 0);
+                checkTrue(`${label} 回退是 degraded`, v.kind === 'degraded');
+            }
+            if (served === 'none') {
+                checkTrue(`${label} 无值写不可用`, v.message.indexOf('不可用') >= 0);
+            }
+        }
+    }
+}
 
 console.log(`\n[S3-5B] ${total - failed}/${total} PASS`);
 process.exit(failed === 0 ? 0 : 1);

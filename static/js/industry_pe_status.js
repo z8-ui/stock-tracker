@@ -16,7 +16,14 @@
 (function (root) {
     'use strict';
 
-    var STEP_TEXT = {
+    // empty 是"上游正常响应但没给数据"，failed 才是"请求/解析出错"。
+    // 两套文案必须分开，否则"正常无数据"会被写成"查询失败"（S3-5B r3）。
+    var STEP_EMPTY_TEXT = {
+        1: '上游未返回行业分类',
+        2: '上游未匹配到行业板块',
+        3: '上游未返回行业 PE 数据'
+    };
+    var STEP_FAILED_TEXT = {
         1: '行业分类查询失败',
         2: '行业板块匹配失败',
         3: '行业 PE 获取失败'
@@ -27,13 +34,15 @@
     }
 
     function stepSuffix(s) {
-        // 只有"本次真的请求过上游并且失败"才允许出现步骤，纯缓存命中不能带上一轮的 step
+        // 只有"本次真的请求过上游"才允许出现步骤，纯缓存命中不能带上一轮的 step
         if (s.fetch_status !== 'failed' && s.fetch_status !== 'empty') return '';
         var n = Number(s.failed_step);
-        if (!STEP_TEXT[n]) return '';
-        var txt = STEP_TEXT[n] + '（第 ' + n + ' 步）';
-        if (s.http_status) txt += ' · HTTP ' + s.http_status;
-        else if (s.field) txt += ' · 字段 ' + s.field;
+        var table = (s.fetch_status === 'empty') ? STEP_EMPTY_TEXT : STEP_FAILED_TEXT;
+        if (!table[n]) return '';
+        var txt = table[n] + '（第 ' + n + ' 步）';
+        // HTTP 码只对 failed 有意义；empty 是正常响应，不挂状态码
+        if (s.fetch_status === 'failed' && s.http_status) txt += ' · HTTP ' + s.http_status;
+        else if (s.field && s.fetch_status === 'failed') txt += ' · 字段 ' + s.field;
         return txt;
     }
 
@@ -120,5 +129,7 @@
         };
     }
 
-    root.industryPeStatus = { view: view, STEP_TEXT: STEP_TEXT };
+    root.industryPeStatus = { view: view,
+                              STEP_EMPTY_TEXT: STEP_EMPTY_TEXT,
+                              STEP_FAILED_TEXT: STEP_FAILED_TEXT };
 })(typeof window !== 'undefined' ? window : this);

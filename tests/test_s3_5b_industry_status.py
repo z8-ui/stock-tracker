@@ -333,7 +333,8 @@ class TestA_StatusMatrix(Base):
         self.assertEqual(tr["fetch_status"], "failed")
         self.assertEqual(tr["served_from"], "memory_fallback")
         self.assertEqual(tr["freshness"], "stale")
-        self.assertEqual(tr["reason"], "本次刷新失败，当前展示旧行业 PE")
+        self.assertEqual(tr["reason"],
+                         "本次刷新失败，当前展示旧行业 PE（行业 PE 获取失败（第 3 步））")
         self.assertAlmostEqual(tr["fetched_at"], ts, delta=0.01)
 
     def test_a11_refresh_failed_file_fallback(self):
@@ -356,7 +357,8 @@ class TestA_StatusMatrix(Base):
             ds.get_industry_pe("600519", refresh=True, trace=tr)
         self.assertEqual(tr["fetch_status"], "empty", "empty 不能变成 failed")
         self.assertEqual(tr["served_from"], "memory_fallback")
-        self.assertEqual(tr["reason"], "本次未返回行业 PE，当前展示旧缓存")
+        self.assertEqual(tr["reason"],
+                         "本次未返回行业 PE，当前展示旧缓存（上游未返回行业 PE 数据（第 3 步））")
         self.assertEqual(tr["failed_step"], 3)
 
     def test_a13_failed_static_hit(self):
@@ -737,3 +739,216 @@ class TestC_ApiPassThrough(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ==================================== D. cache_rejected 必须请求局部化（r3）
+class TestD_CacheRejectedIsolation(Base):
+    """GPT 复现：600519 拿 success 却继承了 300750 的 cache_rejected。"""
+
+    def test_d01_two_stocks_concurrent(self):
+        """A 正常网络成功、B 拒绝坏缓存：两只股票的标志必须各归各的。"""
+        gated = threading.Event()
+        a_started = threading.Event()
+        results = {}
+
+        def fake(name, code, **kw):
+            if code == "600519":
+                a_started.set()
+                gated.wait(5)
+                return ProviderResult(dict(_good()), name, "success", "", time.time(), False, None, {})
+            return ProviderResult(None, name, "failed", "", time.time(), False,
+                                  {"step": 1, "field": "f127", "http_status": 500,
+                                   "type": "ProviderStepError"}, {})
+
+        # 300750 的坏内存缓存（pe=Infinity）——只有它应该被判 cache_rejected
+        self.set_memory({"data": _good(float("inf")), "time": time.time()}, code="300750")
+
+        def worker(code):
+            tr = {}
+            out = ds.get_industry_pe(code, trace=tr)
+            results[code] = (out, tr)
+
+        t1 = threading.Thread(target=worker, args=("600519",))
+        with mock.patch.object(ds._providers, "call", side_effect=fake):
+            t1.start()
+            self.assertTrue(a_started.wait(2), "600519 的 Provider 应已开始")
+            t2 = threading.Thread(target=worker, args=("300750",))
+            t2.start()
+            t2.join(5)
+            gated.set()
+            t1.join(5)
+
+        a_out, a_tr = results["600519"]
+        b_out, b_tr = results["300750"]
+        self.assertEqual(a_out["pe"], 22.74)
+        self.assertEqual(a_tr["served_from"], "network")
+        self.assertFalse(a_tr["cache_rejected"], "600519 本次没拒绝任何缓存，不能继承别人的标记")
+        self.assertEqual(b_out["pe"], 40, "300750 应静态降级到 40")
+        self.assertTrue(b_tr["cache_rejected"], "300750 本次确实拒绝了坏内存")
+        self.assertIsNot(a_tr, b_tr)
+
+    def test_d02_same_stock_does_not_inherit_previous(self):
+        """同一只股票：上一次拒绝过缓存，下一次纯命中必须是 False。"""
+        self.set_memory({"data": _good(float("inf")), "time": time.time()})
+        tr1 = {}
+        p, _ = self.provider()
+        with p:
+            out1 = ds.get_industry_pe("600519", trace=tr1)
+        self.assertEqual(out1["pe"], 22.74)
+        self.assertTrue(tr1["cache_rejected"])
+
+        tr2 = {}
+        p, _ = self.provider()
+        with p:
+            ds.get_industry_pe("600519", trace=tr2)
+        self.assertFalse(tr2["cache_rejected"], "第二次是纯缓存命中，不能借上一次的拒绝事件")
+        self.assertEqual(tr2["fetch_status"], "not_attempted")
+        self.assertIsNot(tr1, tr2)
+        tr2["cache_rejected"] = True
+        self.assertTrue(tr1["cache_rejected"])
+        self.assertIsNot(tr1.get("reason"), tr2.get("reason"))
+
+    def test_d03_bad_memory_then_network_success(self):
+        self.set_memory({"data": _good(float("inf")), "time": time.time()})
+        tr = {}
+        p, _ = self.provider()
+        with p:
+            out = ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(out["pe"], 22.74)
+        self.assertTrue(tr["cache_rejected"])
+        self.assertEqual(tr["served_from"], "network")
+
+    def test_d04_bad_file_then_memory_fallback(self):
+        self.closed()                       # 休市才会先读文件
+        self.set_memory({"data": _good(), "time": time.time() - 60})
+        self.set_file({"__data": _good(float("inf")), "fetched_at": time.time() - 60})
+        tr = {}
+        p, _ = self.provider(step1=_Resp({}, status=500))
+        with p:
+            out = ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(out["pe"], 22.74)
+        self.assertEqual(tr["served_from"], "memory_fallback")
+        self.assertTrue(tr["cache_rejected"], "坏文件被拒绝必须记下来")
+
+    def test_d05_pure_valid_cache_hit(self):
+        self.set_memory({"data": _good(), "time": time.time() - 30})
+        tr = {}
+        p, _ = self.provider()
+        with p:
+            ds.get_industry_pe("600519", trace=tr)
+        self.assertFalse(tr["cache_rejected"])
+        self.assertEqual(tr["fetch_status"], "not_attempted")
+
+    def test_d06_background_swr_does_not_touch_flag(self):
+        ts = time.time() - 7200
+        self.set_memory({"data": _good(), "time": ts})
+        self.set_file({"__data": _good(), "fetched_at": ts})
+        started, release = threading.Event(), threading.Event()
+
+        def fake_get(url, params=None, **kwargs):
+            started.set()
+            release.wait(5)
+            if "stock/get" in url:
+                return _Resp(payload_step1())
+            if "suggest/get" in url:
+                return _Resp(payload_step2())
+            return _Resp(payload_step3(f9=3333))
+
+        swr = self.controlled_swr()
+        tr = {}
+        with mock.patch.object(pe_mod.requests, "get", side_effect=fake_get):
+            ds.get_industry_pe("600519", trace=tr)
+            snapshot = dict(tr)
+            self.assertTrue(started.wait(2))
+            release.set()
+            self.join_swr(swr)
+        self.assertFalse(tr["cache_rejected"])
+        self.assertEqual(tr, snapshot, "后台刷新不得改写前台 cache_rejected 或其它字段")
+
+
+# ============================ E. empty / failed 的 reason 文案必须分开（r3）
+class TestE_ReasonMatrix(Base):
+    """同一 step，empty 只能说"未返回"，failed 才能说"失败"；三种来源分别校验。"""
+
+    def _run(self, status, step, served):
+        """served: static_map / fallback / none，全部走生产 get_industry_pe。"""
+        # 每次子场景都从空缓存开始：否则上一轮的静态/回退结果会被下一轮当成缓存命中
+        self.clear_mem()
+        self.file_cache.clear()
+        err = {"step": step, "field": {1: "f127", 2: "Code", 3: "f9"}[step],
+               "http_status": 500 if status == "failed" else None,
+               "type": "ProviderStepError" if status == "failed" else None}
+
+        def fake(name, code, **kw):
+            return ProviderResult(None, name, status, "", time.time(), False, dict(err), {})
+
+        tr = {}
+        ctx = mock.patch.object(ds._providers, "call", side_effect=fake)
+        if served == "fallback":
+            self.set_memory({"data": _good(), "time": time.time() - 100})
+        with ctx:
+            out = ds.get_industry_pe("600000" if served == "none" else "600519",
+                                    refresh=(served == "fallback"), trace=tr)
+        return out, tr
+
+    def test_e01_empty_reasons_never_say_failed(self):
+        for step in (1, 2, 3):
+            for served in ("static_map", "fallback", "none"):
+                with self.subTest(step=step, served=served):
+                    out, tr = self._run("empty", step, served)
+                    self.assertEqual(tr["fetch_status"], "empty")
+                    self.assertEqual(tr["failed_step"], step)
+                    self.assertNotIn("失败", tr["reason"],
+                                     f"empty 不能写成失败：{tr['reason']}")
+                    self.assertNotIn("查询失败", tr["reason"])
+                    self.assertIn("上游未", tr["reason"], tr["reason"])
+                    json.dumps(tr, allow_nan=False)
+
+    def test_e02_failed_reasons_say_failed(self):
+        for step in (1, 2, 3):
+            for served in ("static_map", "fallback", "none"):
+                with self.subTest(step=step, served=served):
+                    out, tr = self._run("failed", step, served)
+                    self.assertEqual(tr["fetch_status"], "failed")
+                    self.assertEqual(tr["failed_step"], step)
+                    self.assertIn("失败", tr["reason"])
+                    self.assertEqual(tr["http_status"], 500)
+                    json.dumps(tr, allow_nan=False)
+
+    def test_e03_static_reference_wording(self):
+        out, tr = self._run("failed", 2, "static_map")
+        self.assertEqual(out["pe"], 35)
+        self.assertTrue(tr["is_static"])
+        self.assertIn("人工静态参考", tr["reason"])
+        self.assertIn("非实时", tr["reason"])
+
+        out, tr = self._run("empty", 2, "static_map")
+        self.assertTrue(tr["is_static"])
+        self.assertIn("人工静态参考", tr["reason"])
+        self.assertNotIn("失败", tr["reason"])
+
+    def test_e04_fallback_wording_and_original_time(self):
+        out, tr = self._run("failed", 3, "fallback")
+        self.assertEqual(tr["served_from"], "memory_fallback")
+        self.assertIn("本次刷新失败", tr["reason"])
+        self.assertIsNotNone(tr["fetched_at"])
+
+        out, tr = self._run("empty", 3, "fallback")
+        self.assertEqual(tr["served_from"], "memory_fallback")
+        self.assertIn("本次未返回行业 PE", tr["reason"])
+        self.assertNotIn("刷新失败", tr["reason"])
+        self.assertIsNotNone(tr["fetched_at"])
+
+    def test_e05_none_wording(self):
+        out, tr = self._run("empty", 1, "none")
+        self.assertIsNone(out["pe"])
+        self.assertEqual(tr["served_from"], "none")
+        self.assertIn("没有静态参考值", tr["reason"])
+        self.assertNotIn("失败", tr["reason"])
+
+        out, tr = self._run("failed", 1, "none")
+        self.assertIn("失败", tr["reason"])
+
+    def test_e06_empty_does_not_show_http_status(self):
+        _, tr = self._run("empty", 1, "static_map")
+        self.assertIsNone(tr["http_status"], "empty 是正常响应，不能挂 HTTP 错误码")

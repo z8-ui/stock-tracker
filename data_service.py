@@ -1953,6 +1953,32 @@ def _industry_pe_trace_init(trace, stock_code):
     })
 
 
+#: 三步链的原因文案 —— empty 是"没拿到"，failed 是"请求/解析出错"，两者不能混用
+_IP_STEP_EMPTY = {
+    1: "上游未返回行业分类（第 1 步）",
+    2: "上游未匹配到行业板块（第 2 步）",
+    3: "上游未返回行业 PE 数据（第 3 步）",
+}
+_IP_STEP_FAILED = {
+    1: "行业分类查询失败（第 1 步）",
+    2: "行业板块匹配失败（第 2 步）",
+    3: "行业 PE 获取失败（第 3 步）",
+}
+
+
+def _industry_pe_step_reason(fetch_status, step):
+    """按本次真实状态给原因：empty 不说"失败"，failed 不说"暂无"。"""
+    try:
+        step = int(step)
+    except (TypeError, ValueError):
+        return ""
+    if fetch_status == "empty":
+        return _IP_STEP_EMPTY.get(step, "")
+    if fetch_status == "failed":
+        return _IP_STEP_FAILED.get(step, "")
+    return ""
+
+
 def _industry_pe_fetch_status(records):
     """从"本线程"的 Provider 记录里取最近一次上游状态。
 
@@ -2038,6 +2064,9 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
         _INDUSTRY_PE_LAST_DIAG = diag
         return data
 
+    # 本次调用自己的"是否拒绝过缓存"：绝不能读模块级诊断（并发会串到别的股票）
+    rejected = {"flag": False}
+
     # ① 进缓存层之前：非法/可疑内存必须先摘掉，避免 SWR 拿坏值当"旧数据"
     mem_entry = _IN_MEMORY_CACHE.get(key)
     prev_memory = mem_entry.get("data") if isinstance(mem_entry, dict) else None
@@ -2047,6 +2076,7 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
     if isinstance(mem_entry, dict):
         mem_problem = _industry_pe_cache_problem(mem_entry.get("data"))
         if mem_problem:
+            rejected["flag"] = True
             _drop_industry_pe_memory(stock_code)
             _INDUSTRY_PE_LAST_DIAG = {
                 "stock_code": stock_code, "status": "invalid_cache",
@@ -2064,6 +2094,7 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
     served = cache_trace.get("served")
 
     if problem and problem != "absent":
+        rejected["flag"] = True
         # ② 只淘汰实际返回的那一层；网络刚抓到的值不删缓存（问题在解析，不在缓存）
         if served in ("memory", "stale"):
             _drop_industry_pe_memory(stock_code)
@@ -2137,6 +2168,7 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
             "success", "empty", "failed") else "failed"
         err = rec.get("error") or {}
 
+    step_text = _industry_pe_step_reason(fetch_status, err.get("step"))
     dynamic_ok = _industry_pe_cache_ok(result) and not (isinstance(result, dict) and result.get("is_static"))
 
     def _finish(payload, served_from, reason, is_static=False, fetched_at=None,
@@ -2153,8 +2185,8 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
             "freshness": freshness,
             "fetched_at": fetched_at,
             "is_static": bool(is_static),
-            "cache_rejected": bool(_INDUSTRY_PE_LAST_DIAG.get("cache_rejected"))
-            or bool(mem_problem),
+            # 只看本次局部事件：别的股票、上一轮请求都不能借过来
+            "cache_rejected": bool(rejected["flag"]),
             "reason": reason,
             "bk_code": (payload or {}).get("bk_code") if isinstance(payload, dict) else None,
             "industry": (payload or {}).get("industry") if isinstance(payload, dict) else None,
@@ -2171,12 +2203,16 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
             reason = "本次取得东方财富行业 PE"
         elif served == "memory_fallback":
             served_from, freshness = "memory_fallback", "stale"
-            reason = ("本次刷新失败，当前展示旧行业 PE" if fetch_status == "failed"
-                      else "本次未返回行业 PE，当前展示旧缓存")
+            reason = ("本次刷新失败，当前展示旧行业 PE"
+                      if fetch_status == "failed" else "本次未返回行业 PE，当前展示旧缓存")
+            if step_text:
+                reason += f"（{step_text}）"
         elif served == "file_fallback":
             served_from, freshness = "file_fallback", "stale"
-            reason = ("本次刷新失败，当前展示旧行业 PE" if fetch_status == "failed"
-                      else "本次未返回行业 PE，当前展示旧缓存")
+            reason = ("本次刷新失败，当前展示旧行业 PE"
+                      if fetch_status == "failed" else "本次未返回行业 PE，当前展示旧缓存")
+            if step_text:
+                reason += f"（{step_text}）"
         elif served in ("memory", "stale"):
             served_from = "memory"
             freshness = "stale" if stale else "fresh"
@@ -2207,10 +2243,8 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
         # 诊断保留上游真实状态（empty/failed），只补"这次用了静态参考"
         _INDUSTRY_PE_LAST_DIAG.update({"served_from": "static_map", "pe": static_pe,
                                        "is_static": True})
-        step = err.get("step")
-        src = {1: "行业分类查询失败", 2: "行业板块匹配失败", 3: "行业 PE 获取失败"}.get(step)
-        reason = (f"{src}（第 {step} 步），当前展示人工静态参考 PE，非实时"
-                  if src else "动态行业 PE 不可用，当前展示人工静态参考 PE，非实时")
+        reason = (f"{step_text}，当前展示人工静态参考 PE，非实时"
+                  if step_text else "动态行业 PE 不可用，当前展示人工静态参考 PE，非实时")
         return _finish(payload, "static_map", reason, is_static=True,
                        fetched_at=None, freshness="unknown")
 
@@ -2222,9 +2256,7 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
                "asof": None,
                "reason": "没有真实行业 PE，不用默认倍数顶替"}
     _INDUSTRY_PE_LAST_DIAG.update({"served_from": "none", "is_static": False})
-    step = err.get("step")
-    src = {1: "行业分类查询失败", 2: "行业板块匹配失败", 3: "行业 PE 获取失败"}.get(step)
-    reason = (f"{src}（第 {step} 步），且该股票没有静态参考值" if src
+    reason = (f"{step_text}，且该股票没有静态参考值" if step_text
               else "行业 PE 不可用，且该股票没有静态参考值")
     return _finish(payload, "none", reason, is_static=False,
                    fetched_at=None, freshness="unknown")
