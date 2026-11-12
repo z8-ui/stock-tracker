@@ -1026,3 +1026,213 @@ class TestG_HighPeAndProvenance(unittest.TestCase):
                 with self._provider(counter, f9):
                     out = ds.get_industry_pe("600519")
                 self.assertAlmostEqual(out["pe"], round(f9 / 100, 2), places=2)
+
+
+# ================================ H. 来源字段必须证明 f9/100（r3）
+class TestH_ProvenanceScale(unittest.TestCase):
+    """f9_scale 必须等于接口口径 100；不完整/自造 scale 都不算自证。"""
+
+    def setUp(self):
+        isolate_caches(self)
+
+    def test_h1_2274_scale100_ok(self):
+        self.assertTrue(ds._industry_pe_provenance_ok({"pe": 22.74, "pe_raw": 2274, "f9_scale": 100}))
+        self.assertTrue(ds._industry_pe_cache_ok({"pe": 22.74, "pe_raw": 2274, "f9_scale": 100}))
+
+    def test_h2_55001_scale100_ok(self):
+        self.assertTrue(ds._industry_pe_provenance_ok({"pe": 550.01, "pe_raw": 55001, "f9_scale": 100}))
+
+    def test_h3_227400_scale100_ok(self):
+        self.assertTrue(ds._industry_pe_provenance_ok({"pe": 2274.0, "pe_raw": 227400, "f9_scale": 100}))
+
+    def test_h4_scale1_rejected(self):
+        bad = {"pe": 2274, "pe_raw": 2274, "f9_scale": 1}
+        self.assertFalse(ds._industry_pe_provenance_ok(bad))
+        self.assertFalse(ds._industry_pe_cache_ok(bad))
+
+    def test_h5_scale10_rejected(self):
+        self.assertFalse(ds._industry_pe_provenance_ok({"pe": 227.4, "pe_raw": 2274, "f9_scale": 10}))
+
+    def test_h6_scale1000_rejected(self):
+        self.assertFalse(ds._industry_pe_provenance_ok({"pe": 2.274, "pe_raw": 2274, "f9_scale": 1000}))
+
+    def test_h7_bool_scale_rejected(self):
+        self.assertFalse(ds._industry_pe_provenance_ok({"pe": 22.74, "pe_raw": 2274, "f9_scale": True}))
+
+    def test_h8_non_finite_scale_rejected(self):
+        for bad in (float("inf"), float("-inf"), float("nan"), "Infinity", "NaN"):
+            with self.subTest(scale=bad):
+                self.assertFalse(ds._industry_pe_provenance_ok(
+                    {"pe": 22.74, "pe_raw": 2274, "f9_scale": bad}))
+
+    def test_h9_partial_provenance_not_proof(self):
+        self.assertFalse(ds._industry_pe_provenance_ok({"pe": 22.74, "pe_raw": 2274}))
+        self.assertFalse(ds._industry_pe_provenance_ok({"pe": 22.74, "f9_scale": 100}))
+        self.assertFalse(ds._industry_pe_cache_ok({"pe": 22.74, "pe_raw": 2274}))
+
+    def test_h10_legacy_no_fields_compatible(self):
+        # 两个来源字段都缺失 = 旧格式，继续按 pe<=500 可读
+        self.assertIsNone(ds._industry_pe_provenance_ok({"pe": 22.74}))
+        self.assertTrue(ds._industry_pe_cache_ok({"pe": 22.74}))
+        self.assertEqual(ds._industry_pe_cache_problem({"pe": 2274}),
+                         "legacy_unscaled_suspicious")
+
+    def test_h11_scale1_cache_rejected_with_real_call(self):
+        """GPT 复现场景：pe=2274/raw=2274/scale=1 不得被当成合法动态 PE。"""
+        ds._IN_MEMORY_CACHE["industry_pe_600519"] = {
+            "data": {"pe": 2274, "pe_raw": 2274, "f9_scale": 1,
+                     "industry": "白酒Ⅱ", "source": "eastmoney", "is_static": False},
+            "time": ds.time.time() - 60,
+        }
+        counter = {"n": 0}
+
+        def call(name, *a, **k):
+            counter["n"] += 1
+            from services.data.base import ProviderResult
+            return ProviderResult({"pe": 22.22, "pe_raw": 2222, "f9_scale": 100,
+                                   "industry": "白酒Ⅱ", "source": "eastmoney",
+                                   "is_static": False},
+                                  "eastmoney_industry_pe", "success", "", ds.time.time(), False, None)
+
+        with mock.patch.object(ds._providers, "call", side_effect=call):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 22.22, "错误 scale 的缓存必须被拒绝并重抓")
+        self.assertEqual(counter["n"], 1)
+        self.assertEqual(ds.get_industry_pe_diagnostic().get("problem"), "unit_mismatch")
+        ds._IN_MEMORY_CACHE.pop("industry_pe_600519", None)
+
+    def test_h12_scale1_upstream_failed_not_used(self):
+        ds._IN_MEMORY_CACHE["industry_pe_600519"] = {
+            "data": {"pe": 2274, "pe_raw": 2274, "f9_scale": 1, "is_static": False},
+            "time": ds.time.time() - 60,
+        }
+        counter = {"n": 0}
+
+        def call(name, *a, **k):
+            counter["n"] += 1
+            from services.data.base import ProviderResult
+            return ProviderResult(None, "eastmoney_industry_pe", "failed", "", ds.time.time(),
+                                  False, {"step": 3})
+
+        with mock.patch.object(ds._providers, "call", side_effect=call):
+            out = ds.get_industry_pe("600519")
+        self.assertNotEqual(out["pe"], 2274)
+        self.assertTrue(out["is_static"])
+        self.assertEqual(counter["n"], 1)
+        ds._IN_MEMORY_CACHE.pop("industry_pe_600519", None)
+
+
+# ====================== I. 极大整数 / 溢出不得逃逸（r3）
+class TestI_OverflowSafe(unittest.TestCase):
+
+    def setUp(self):
+        isolate_caches(self)
+    def test_i1_cache_pe_10_400_rejected(self):
+        self.assertFalse(ds._industry_pe_value_ok({"pe": 10 ** 400}))
+        self.assertFalse(ds._industry_pe_cache_ok({"pe": 10 ** 400}))
+
+    def test_i2_provider_f9_10_400_failed_step3(self):
+        res, _ = run_chain(step3=_Resp(payload_step3(10 ** 400)))
+        self.assertEqual(res.status, "failed")
+        self.assertEqual(res.error["step"], 3)
+        self.assertEqual(res.error["field"], "f9")
+        self.assertIn("浮点", res.error["message"])
+        self.assertEqual(res.data, None)
+
+    def test_i3_provider_f9_1e9999_failed_step3(self):
+        res, _ = run_chain(step3=_Resp(payload_step3("1e9999")))
+        self.assertEqual(res.status, "failed")
+        self.assertEqual(res.error["step"], 3)
+        self.assertEqual(res.error["field"], "f9")
+
+    def test_i4_provider_f9_infinity_failed_step3(self):
+        res, _ = run_chain(step3=_Resp(payload_step3(float("inf"))))
+        self.assertEqual(res.status, "failed")
+        self.assertEqual(res.error["step"], 3)
+        self.assertEqual(res.error["field"], "f9")
+
+    def test_i5_provider_normal_values_ok(self):
+        for f9, pe in ((2274, 22.74), (55001, 550.01)):
+            with self.subTest(f9=f9):
+                res, _ = run_chain(step3=_Resp(payload_step3(f9)))
+                self.assertEqual(res.status, "success")
+                self.assertEqual(res.data["pe"], pe)
+
+    def test_i6_memory_huge_upstream_failed(self):
+        ds._IN_MEMORY_CACHE["industry_pe_600519"] = {
+            "data": {"pe": 10 ** 400, "is_static": False}, "time": ds.time.time()}
+        counter = {"n": 0}
+
+        def call(name, *a, **k):
+            counter["n"] += 1
+            from services.data.base import ProviderResult
+            return ProviderResult(None, "eastmoney_industry_pe", "failed", "", ds.time.time(),
+                                  False, {"step": 3})
+
+        with mock.patch.object(ds._providers, "call", side_effect=call):
+            out = ds.get_industry_pe("600519")     # 不得抛 OverflowError
+        self.assertEqual(out["pe"], 35)
+        self.assertTrue(out["is_static"])
+        json.dumps(out, ensure_ascii=False, allow_nan=False)
+        self.assertEqual(counter["n"], 1)
+        ds._IN_MEMORY_CACHE.pop("industry_pe_600519", None)
+
+    def test_i7_file_huge_upstream_failed(self):
+        h = _CacheHarness(self, memory=None,
+                          file={"industry_pe_600519": _file_entry({"pe": 10 ** 400}, ds.time.time())},
+                          trading=True)
+        counter = {"n": 0}
+
+        def call(name, *a, **k):
+            counter["n"] += 1
+            from services.data.base import ProviderResult
+            return ProviderResult(None, "eastmoney_industry_pe", "failed", "", ds.time.time(),
+                                  False, {"step": 3})
+
+        with mock.patch.object(ds._providers, "call", side_effect=call):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 35)
+        self.assertTrue(out["is_static"])
+        json.dumps(out, ensure_ascii=False, allow_nan=False)
+        self.assertNotIn("industry_pe_600519", h.file, "坏文件应按分层策略淘汰")
+
+    def test_i8_huge_memory_good_file_not_misdeleted(self):
+        old_ts = ds.time.time() - 7200
+        h = _CacheHarness(self,
+                          memory={"data": {"pe": 10 ** 400, "is_static": False}, "time": ds.time.time()},
+                          file={"industry_pe_600519": _file_entry(
+                              {"pe": 22.74, "pe_raw": 2274, "f9_scale": 100,
+                               "is_static": False, "industry": "白酒Ⅱ"}, old_ts)},
+                          trading=True)
+        counter = {"n": 0}
+
+        def call(name, *a, **k):
+            counter["n"] += 1
+            from services.data.base import ProviderResult
+            return ProviderResult(None, "eastmoney_industry_pe", "failed", "", ds.time.time(),
+                                  False, {"step": 3})
+
+        with mock.patch.object(ds._providers, "call", side_effect=call):
+            out = ds.get_industry_pe("600519")
+        self.assertEqual(out["pe"], 22.74, "合法文件必须保留并可用")
+        self.assertIn("industry_pe_600519", h.file)
+        self.assertNotIn("industry_pe_600519", ds._IN_MEMORY_CACHE)
+        self.assertAlmostEqual(out["_asof"], old_ts, places=3)
+        self.assertEqual(counter["n"], 1)
+
+    def test_i9_business_result_strict_json(self):
+        ds._IN_MEMORY_CACHE["industry_pe_600519"] = {
+            "data": {"pe": 10 ** 400}, "time": ds.time.time()}
+        counter = {"n": 0}
+
+        def call(name, *a, **k):
+            counter["n"] += 1
+            from services.data.base import ProviderResult
+            return ProviderResult(None, "eastmoney_industry_pe", "empty", "", ds.time.time(),
+                                  False, {"step": 1})
+
+        with mock.patch.object(ds._providers, "call", side_effect=call):
+            out = ds.get_industry_pe("600000")
+        json.dumps(out, ensure_ascii=False, allow_nan=False)
+        self.assertIsNone(out["pe"])
+        ds._IN_MEMORY_CACHE.pop("industry_pe_600519", None)

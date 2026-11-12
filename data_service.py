@@ -20,6 +20,7 @@ from market_calendar import load_calendar, is_trading_day
 
 # V2.1 S1：数据源访问开始走 Provider 体系（目前只搬了腾讯行情）
 from services.data import registry as _providers
+from services.data.providers.eastmoney_industry_pe import F9_SCALE
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -1807,7 +1808,11 @@ PE_LEGACY_SUSPICIOUS = 500.0
 
 
 def _industry_pe_value_ok(value):
-    """形状校验：dict + pe 是有限正数（**不设上限**）。"""
+    """形状校验：dict + pe 是有限正数（**不设上限**）。
+
+    r3：`float(10**400)` 会抛 OverflowError（不是 ValueError），
+    以前这类历史缓存会直接把异常抛到估值接口；这里一律按"非法数据"处理。
+    """
     if not isinstance(value, dict):
         return False
     pe = value.get("pe")
@@ -1815,34 +1820,46 @@ def _industry_pe_value_ok(value):
         return False
     try:
         num = float(pe)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return math.isfinite(num) and num > 0
 
 
 def _industry_pe_provenance_ok(value):
-    """有 pe_raw/f9_scale 时，校验 pe 确实等于 pe_raw/scale。
+    """来源字段能否证明"pe 就是 f9/100"。
 
-    返回 True/False；没有来源信息（旧格式缓存）返回 None —— 表示"无法证明"。
-    这一步是"550.01 合法"和"2274 可疑"能分开的关键：
-    新数据能自证口径，旧数据不能。
+    返回 True / False / None：
+      True  —— 两个来源字段都在，且 scale 等于接口口径 100、pe ≈ pe_raw/100；
+      False —— 有来源字段但不成立（口径错、类型错、非有限、只给了一个）；
+      None  —— 两个来源字段都没有（旧格式缓存），无法证明。
+
+    r3 修正两个口子（GPT 复现）：
+      1. 只校验 `pe ≈ pe_raw/scale` 会被"自带错误 scale"自证合法：
+         pe=2274、pe_raw=2274、f9_scale=1 竟然通过。口径必须**钉死**在 100；
+      2. 只提供 pe_raw 或只提供 f9_scale，属于"来源信息不完整"，不能算自证通过。
     """
-    raw, scale = value.get("pe_raw"), value.get("f9_scale")
-    if raw is None or scale is None:
+    has_raw, has_scale = "pe_raw" in value, "f9_scale" in value
+    if not has_raw and not has_scale:
         return None
+    if not (has_raw and has_scale):
+        return False                      # 不完整的来源信息不是证明
+    raw, scale = value.get("pe_raw"), value.get("f9_scale")
     if isinstance(raw, bool) or isinstance(scale, bool):
         return False
     try:
         raw_f, scale_f = float(raw), float(scale)
         pe = float(value.get("pe"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     if not (math.isfinite(raw_f) and math.isfinite(scale_f) and math.isfinite(pe)):
         return False
-    if scale_f <= 0:
+    if scale_f != F9_SCALE:               # 唯一合法口径：f9 放大 100 倍
         return False
-    expected = raw_f / scale_f
-    return abs(expected - pe) <= max(0.01, abs(expected) * 1e-6)
+    if raw_f <= 0:
+        return False
+    expected = raw_f / F9_SCALE
+    # 两位小数舍入（round(pe,2)）允许半个最小单位，再加一点浮点余量
+    return abs(expected - pe) <= 0.005 + 1e-9
 
 
 def _industry_pe_cache_problem(value):

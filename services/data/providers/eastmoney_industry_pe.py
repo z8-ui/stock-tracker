@@ -130,8 +130,17 @@ def _finite_number(value, *, step, field):
             num = float(text)
         except ValueError:
             raise _fail(step, f"field={field} 不是数值：{value!r}", field=field)
+        except OverflowError:
+            # "1e9999" 这类会转成 inf（下面被 isfinite 拦住）；极长数字串可能直接溢出
+            raise _fail(step, f"field={field} 不是有限数值：{value!r}"[:200], field=field)
     elif isinstance(value, (int, float)):
-        num = float(value)
+        try:
+            num = float(value)
+        except OverflowError:
+            # 10**400 这类整数：float() 直接抛 OverflowError，不能被当成"未知异常"逃逸，
+            # 必须归因到第 3 步、field=f9
+            raise _fail(step, f"field={field} 超出浮点范围（极大的整数）：{str(value)[:40]}…",
+                        field=field)
     else:
         raise _fail(step, f"field={field} 类型不支持：{type(value).__name__}", field=field)
     if not math.isfinite(num):
