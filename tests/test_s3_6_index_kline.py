@@ -184,6 +184,26 @@ class TencentKlineProviderTest(unittest.TestCase):
                 res = self.p.fetch("000001", 30)
                 self.assertEqual(res.status, "failed", bad)
 
+    def test_every_ohlc_field_rejects_non_finite(self):
+        # P1-C：不只是 open；close/high/low 任一出现 NaN/Infinity/-Infinity 都必须 failed
+        for idx in (1, 2, 3, 4):
+            for bad in ("NaN", "Infinity", "-Infinity"):
+                raw = load_raw(RAW30)
+                raw["data"]["sh000001"]["day"][0][idx] = bad
+                with self.subTest(field=idx, bad=bad), \
+                        mock.patch.object(tencent_mod.requests, "get", return_value=FakeResp(raw)):
+                    res = self.p.fetch("000001", 30)
+                    self.assertEqual(res.status, "failed")
+
+    def test_volume_non_finite_rejected(self):
+        for bad in ("NaN", "Infinity", "-Infinity"):
+            raw = load_raw(RAW30)
+            raw["data"]["sh000001"]["day"][0][5] = bad
+            with self.subTest(bad=bad), \
+                    mock.patch.object(tencent_mod.requests, "get", return_value=FakeResp(raw)):
+                res = self.p.fetch("000001", 30)
+                self.assertEqual(res.status, "failed")
+
     def test_invalid_date_order_and_ohlc_rejected(self):
         raw = load_raw(RAW30)
         raw["data"]["sh000001"]["day"][0][0] = "2026-02-30"

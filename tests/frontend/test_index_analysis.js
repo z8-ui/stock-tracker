@@ -150,6 +150,40 @@ function body(over) {
     ok('旧请求未覆盖新指数', /21:10:00/.test(switched) && !/21:00:00/.test(switched), switched.slice(-120));
     ok('切换后数据截至仍来自新请求', /数据截至 2026-11-13/.test(switched));
 
+    /* E. A 慢 failed、B 快成功 → 最终只有 B */
+    el('tech-analysis-summary').textContent = '';
+    el('tech-analysis-summary').innerHTML = '';
+    el('tech-analysis-summary').children = [];
+    sandbox.loadIndexAnalysis('000001', '上证指数');
+    await tick(2);
+    const e1 = state.fetches[state.fetches.length - 1];
+    sandbox.loadIndexAnalysis('399001', '深证成指');
+    await tick(2);
+    const e2 = state.fetches[state.fetches.length - 1];
+    e2.d.resolve(body({ data: Object.assign(body().data, { data_asof: '2026-11-13', asof: '2026-11-13 21:20:00' }) }));
+    await tick();
+    e1.d.reject(new Error('old failed'));
+    await tick();
+    const eHtml = el('tech-analysis-summary').innerHTML;
+    ok('A 慢失败不覆盖 B 成功', /21:20:00/.test(eHtml) && !/网络错误/.test(eHtml));
+
+    /* F. 同一指数连续重试：以最新请求为准 */
+    el('tech-analysis-summary').textContent = '';
+    el('tech-analysis-summary').innerHTML = '';
+    el('tech-analysis-summary').children = [];
+    sandbox.loadIndexAnalysis('000688', '科创50');
+    await tick(2);
+    const retry1 = state.fetches[state.fetches.length - 1];
+    sandbox.loadIndexAnalysis('000688', '科创50');
+    await tick(2);
+    const retry2 = state.fetches[state.fetches.length - 1];
+    retry2.d.resolve(body({ data: Object.assign(body().data, { asof: '2026-11-13 21:30:00' }) }));
+    await tick();
+    retry1.d.resolve(body({ data: Object.assign(body().data, { asof: '2026-11-13 21:00:00' }) }));
+    await tick();
+    const fHtml = el('tech-analysis-summary').innerHTML;
+    ok('同指数重试以最新请求为准', /21:30:00/.test(fHtml) && !/21:00:00/.test(fHtml));
+
     /* D. 网络错误：当前请求显示网络错误，不抛 unhandled */
     el('tech-analysis-summary').textContent = '';
     el('tech-analysis-summary').innerHTML = '';

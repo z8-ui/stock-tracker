@@ -7,7 +7,6 @@ import requests
 import hashlib
 import json
 import math
-import random
 import os
 import time
 import threading
@@ -15,7 +14,7 @@ from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from policy_notes import get_policy_notes
-from config import ALLOW_MOCK_FALLBACK, STALE_AFTER_SEC, VALUATION_SAFETY_MARGIN
+from config import STALE_AFTER_SEC, VALUATION_SAFETY_MARGIN
 from market_calendar import load_calendar, is_trading_day
 
 # V2.1 S1：数据源访问开始走 Provider 体系（目前只搬了腾讯行情）
@@ -257,6 +256,8 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
             out["fetch_status"] = "failed"      # 本次确实打了上游、并且失败了
         elif trace.get("fetch_empty"):
             out["fetch_status"] = "empty"       # 接口成功，但确实没有数据（≠ 接口挂了）
+        elif trace.get("fetch_not_attempted"):
+            out["fetch_status"] = "not_attempted"  # 等待他人刷新/冷却期内拒绝，自己没打上游
         return out
 
     out["data_hash"] = _fingerprint(served_data)
@@ -967,21 +968,8 @@ def _num(v, default=0.0):
         return default
 
 
-# 固定板块列表（A股行业板块）
-SECTOR_LIST = [
-    "银行", "保险", "证券", "房地产开发", "半导体",
-    "软件开发", "通信设备", "汽车整车", "汽车零部件", "锂电池",
-    "白酒", "食品饮料", "医药商业", "化学制药", "医疗器械",
-    "煤炭开采", "钢铁", "有色金属", "电力", "光伏设备",
-    "军工装备", "家电", "纺织服装", "商业百货", "文化传媒",
-    "游戏", "航空机场", "物流", "工程建设", "水泥建材"
-]
-
 SECTOR_FLOW_TTL = 60          # 板块资金流：分钟级变量，5 页抓取成本高，60s 足够
 SECTOR_VALUATION_TTL = 300    # 板块估值：PE/PB 是日频基本面，5 分钟粒度已过剩
-
-# 最近一次 Provider 结果（S3-3A：只记在内存供观察）
-_SECTOR_LAST_RESULT = {}
 
 # 旧缓存一次性安全刷新：key -> 上次尝试时刻（进程内；重启后再试一次是期望行为）
 _LEGACY_MIGRATION_AT = {}
@@ -1063,42 +1051,9 @@ def _needs_legacy_migration(cache_key):
     return True
 
 
-def _mock_sector_flow():
-    """模拟板块资金流（默认关闭；仅 ALLOW_MOCK_FALLBACK=True 时用于界面演示）。
-
-    ⚠️ Q7=A：S3-6 连同 ALLOW_MOCK_FALLBACK 一起删除。保留期间必须打 is_mock=True，
-       不允许混进真实分析。
-    """
-    result = []
-    market_change = _get_market_change()
-    random.seed(datetime.now().strftime("%Y%m%d"))
-    growth = ["半导体", "软件开发", "通信设备", "光伏设备", "锂电池", "军工装备", "游戏"]
-    cyclical = ["证券", "有色金属", "煤炭开采", "钢铁", "水泥建材", "房地产开发", "汽车整车"]
-    defensive = ["银行", "电力", "食品饮料", "煤炭开采", "医药商业", "白酒", "保险"]
-    for name in SECTOR_LIST:
-        if name in growth:
-            offset = random.uniform(-2.0, 4.0)
-        elif name in cyclical:
-            offset = random.uniform(-3.0, 3.0)
-        else:
-            offset = random.uniform(-1.5, 2.0)
-        change = round(market_change + offset, 2)
-        if name in defensive and market_change < -1:
-            change = round(change + random.uniform(1.0, 3.0), 2)
-            change = min(change, 2.0)
-        flow = round(change * random.uniform(2, 6), 2)
-        result.append({"name": name, "change": change, "flow": flow})
-    result.sort(key=lambda x: x["change"], reverse=True)
-    for row in result:
-        row["is_mock"] = True
-    return result
-
-
 def _sector_provider_result(mode):
-    """调用板块 Provider（registry 里已注册）并留一份结果供观察/后续元数据使用。"""
-    res = _providers.call("eastmoney_sector", mode=mode)
-    _SECTOR_LAST_RESULT[mode] = res
-    return res
+    """调用板块 Provider（registry 里已注册）；结果只作为本次请求的局部返回值。"""
+    return _providers.call("eastmoney_sector", mode=mode)
 
 
 def _validate_sectors(data):
@@ -1113,12 +1068,53 @@ def _validate_sectors(data):
     return False
 
 
+def _has_mock_rows(value):
+    """递归识别旧 mock 标记；只用于拒绝旧缓存/旧元数据，不生成任何数据。"""
+    if isinstance(value, list):
+        return any(isinstance(row, dict) and row.get("is_mock") for row in value)
+    if isinstance(value, dict):
+        if value.get("is_mock"):
+            return True
+        return any(_has_mock_rows(v) for v in value.values() if isinstance(v, (list, dict)))
+    return False
+
+
+# 旧 mock 缓存恢复协调：只记录“谁在刷新/上次刷新何时/刷新出的数据”，
+# 不共享 ProviderResult，也不把一次请求的 fetch_status 冒充给另一请求。
+_MOCK_REPAIR_LOCK = threading.Lock()
+_MOCK_REPAIR_INFLIGHT = {}          # cache_key -> threading.Event
+_MOCK_REPAIR_LAST = {}              # cache_key -> 上次强制刷新完成时刻
+_MOCK_REPAIR_RESULT = {}            # cache_key -> 刷新出的真实数据（仅数据）
+_MOCK_REPAIR_COOLDOWN = 30.0        # 失败后 30s 内不重复打上游
+_MOCK_REPAIR_WAIT = 10.0
+
+
+def _sector_cache_looks_mock(cache_key):
+    """读时守卫：内存、文件数据、可信旁路元数据任一声明 Mock 即视为污染。"""
+    mem = _IN_MEMORY_CACHE.get(cache_key)
+    if isinstance(mem, dict) and _has_mock_rows(mem.get("data")):
+        return True
+    try:
+        value, fetched_at = _cache_payload(cache_key)
+    except Exception:
+        return False
+    if _has_mock_rows(value):
+        return True
+    record = _meta_record(cache_key)
+    if isinstance(record, dict) and record.get("is_mock"):
+        # 元数据只在确实描述这份数据时采信，避免旧 meta 误杀新数据
+        return _meta_trust(record, value, fetched_at) == "ok"
+    return False
+
+
 def _sector_cached_get(cache_key, mode, ttl, trace=None):
     """板块两个接口共用的取数路径：Provider → 缓存 → 旁路元数据 → 旧缓存迁移。
 
     - `meta_fn` 让 metadata 与数据同一次落盘（partial 不会在缓存里变成 complete）
     - 旧缓存（无可信元数据）先做**一次**安全刷新；刷新失败仍返回旧数据，
       由 data_meta() 如实标 unknown/stale（绝不冒充完整）
+    - S3-6：旧版 Mock 缓存读时拒绝；同一 key 的并发恢复只允许一个请求真正打上游，
+      其余请求等待协调结果，失败则直接返回 None（不重复刷、不把旧 Mock 当数据）。
     """
     captured = {}
 
@@ -1126,8 +1122,6 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
         res = _sector_provider_result(mode)
         captured["res"] = res
         if res.status in ("failed", "empty") or not res.data:
-            if ALLOW_MOCK_FALLBACK:
-                return _mock_sector_flow() if mode == "flow" else _mock_sector_valuation()
             return None
         return res.data
 
@@ -1146,21 +1140,81 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
                     trace["fetch_empty"] = True
         return out
 
+    def _force_refresh():
+        return _finish(_cached_get(cache_key, _fetch, validate_fn=_validate_sectors,
+                                   source="eastmoney_sector", ttl=ttl, force=True,
+                                   trace=trace, meta_fn=_meta))
+
+    def _reject_mock():
+        if trace is not None:
+            trace["mock_rejected"] = True
+            trace["served"] = "none"
+            trace["fetch_not_attempted"] = True
+        return None
+
+    def _repair_mock():
+        """返回真实数据或 None；同一 key 同时最多一个 leader 打上游。"""
+        leader = False
+        evt = None
+        with _MOCK_REPAIR_LOCK:
+            last = _MOCK_REPAIR_LAST.get(cache_key, 0.0)
+            if time.time() - last < _MOCK_REPAIR_COOLDOWN:
+                return _reject_mock()
+            evt = _MOCK_REPAIR_INFLIGHT.get(cache_key)
+            if evt is None:
+                evt = threading.Event()
+                _MOCK_REPAIR_INFLIGHT[cache_key] = evt
+                _MOCK_REPAIR_RESULT.pop(cache_key, None)
+                leader = True
+        if not leader:
+            evt.wait(_MOCK_REPAIR_WAIT)
+            recovered = _MOCK_REPAIR_RESULT.get(cache_key)
+            if recovered is not None and not _has_mock_rows(recovered):
+                if trace is not None:
+                    trace["served"] = "memory"
+                return recovered
+            return _reject_mock()
+        try:
+            try:
+                out = _force_refresh()
+            except Exception:
+                out = None          # 恢复失败只拒绝本批，不让异常穿透成 500
+            if out is None or _has_mock_rows(out):
+                out = None
+            with _MOCK_REPAIR_LOCK:
+                _MOCK_REPAIR_LAST[cache_key] = time.time()
+                if out is not None:
+                    _MOCK_REPAIR_RESULT[cache_key] = out
+            return out if out is not None else _reject_mock()
+        finally:
+            with _MOCK_REPAIR_LOCK:
+                _MOCK_REPAIR_INFLIGHT.pop(cache_key, None)
+                evt.set()
+
+    if _sector_cache_looks_mock(cache_key):
+        return _repair_mock()
+
     if _needs_legacy_migration(cache_key):
         _LEGACY_MIGRATION_AT[cache_key] = time.time()
         try:
-            return _finish(_cached_get(cache_key, _fetch, validate_fn=_validate_sectors,
-                                       source="eastmoney_sector", ttl=ttl, force=True,
-                                       trace=trace, meta_fn=_meta))
+            out = _finish(_cached_get(cache_key, _fetch, validate_fn=_validate_sectors,
+                                      source="eastmoney_sector", ttl=ttl, force=True,
+                                      trace=trace, meta_fn=_meta))
+            if out is not None and _has_mock_rows(out):
+                return _repair_mock()
+            return out
         except Exception:
             # 一次性安全刷新失败：继续走正常路径（有旧缓存就返回旧缓存）
             if trace is not None:
                 trace.pop("served", None)
             if captured.get("res") is None:
                 captured.clear()
-    return _finish(_cached_get(cache_key, _fetch, validate_fn=_validate_sectors,
-                               source="eastmoney_sector", ttl=ttl,
-                               trace=trace, meta_fn=_meta))
+    out = _finish(_cached_get(cache_key, _fetch, validate_fn=_validate_sectors,
+                              source="eastmoney_sector", ttl=ttl,
+                              trace=trace, meta_fn=_meta))
+    if out is not None and _has_mock_rows(out):
+        return _repair_mock()
+    return out
 
 
 def get_sector_flow(trace=None):
@@ -1181,20 +1235,6 @@ def get_sector_flow(trace=None):
       合法的 5 行测试缓存同样不会被删，只会在下一次成功刷新时被真实数据替换。
     """
     return _sector_cached_get("sector_flow", "flow", SECTOR_FLOW_TTL, trace=trace)
-
-
-def _get_market_change():
-    """获取真实大盘涨跌幅作为基准"""
-    try:
-        resp = requests.get("http://qt.gtimg.cn/q=sh000001",
-                          headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
-        resp.encoding = "gbk"
-        parts = resp.text.split("~")
-        if len(parts) > 32 and parts[32]:
-            return float(parts[32])
-    except:
-        pass
-    return -0.5  # 默认微跌
 
 
 # ==============================================================
@@ -2463,39 +2503,6 @@ def get_index_history(index_code, days=30):
     return res.data if res.ok() else None
 
 
-def _mock_index_history(index_code, days=30):
-    """模拟历史K线兜底"""
-    market = "sh" if index_code.startswith("0") or index_code.startswith("6") else "sz"
-    try:
-        r = requests.get(f"http://qt.gtimg.cn/q={market}{index_code}",
-                        headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
-        r.encoding = "gbk"
-        parts = r.text.split("~")
-        cur_price = float(parts[3]) if len(parts) > 3 and parts[3] else 2000
-    except:
-        cur_price = 2000
-    
-    random.seed(index_code)
-    result = []
-    today = datetime.now()
-    price = cur_price * 0.85
-    
-    for i in range(days):
-        day = today - timedelta(days=(days - 1 - i))
-        while day.weekday() >= 5: day -= timedelta(days=1)
-        change = random.uniform(-0.03, 0.03)
-        price *= (1 + change)
-        result.append({"date": day.strftime("%Y-%m-%d"),
-                      "open": round(price * (1 - change * 0.3), 2),
-                      "close": round(price, 2),
-                      "high": round(price * (1 + abs(random.uniform(0, 0.02))), 2),
-                      "low": round(price * (1 - abs(random.uniform(0, 0.02))), 2),
-                      "volume": random.randint(5000000, 30000000),
-                      "is_mock": True})      # 模拟 K 线，禁止当真实行情用
-    return result
-
-
-
 def estimate_intrinsic_value(stock_quote, trace=None, industry_trace=None):
     """估算内在价值（PE 估算法）
 
@@ -2629,19 +2636,3 @@ def get_sector_valuation(trace=None):
     """
     return _sector_cached_get("sector_valuation", "valuation", SECTOR_VALUATION_TTL,
                               trace=trace)
-
-
-
-def _mock_sector_valuation():
-    """模拟板块估值"""
-    sectors = [("白酒",35,8),("银行",6,0.7),("保险",12,1.5),("证券",22,1.8),
-               ("半导体",60,5),("软件开发",55,4.5),("医药生物",40,4),("新能源",42,3.5),
-               ("光伏",35,3),("汽车整车",28,2.5),("家电",15,2.8),("食品饮料",30,6),
-               ("煤炭",8,1.2),("有色金属",18,2.5),("电力",22,1.8),("军工",55,3.5),
-               ("通信",32,2.8),("房地产",10,0.8),("化工",20,2.2),("机械设备",25,2.5)]
-    random.seed(datetime.now().strftime("%Y%m"))
-    return [{"name": n, "pe": round(p * random.uniform(0.7,1.3), 2),
-             "pb": round(q * random.uniform(0.8,1.2), 2),
-             "change": round(random.uniform(-3,3), 2),
-             "market_cap": round(random.uniform(500,30000), 2),
-             "is_mock": True} for n, p, q in sectors]   # 模拟估值，前端必须标"模拟数据"

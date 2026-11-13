@@ -534,7 +534,7 @@ def api_sector_valuation():
         is_mock = any(bool(s.get("is_mock")) for s in data if isinstance(s, dict))
         resp = jsonify({"code": 200, "data": data, "is_mock": is_mock})
         return _attach_data_headers(resp, meta)
-    resp = jsonify({"code": 500, "msg": "获取板块估值失败（接口未返回，未启用模拟兜底）"})
+    resp = jsonify({"code": 500, "msg": "获取板块估值失败（上游未返回数据）"})
     return _attach_data_headers(resp, meta)
 
 

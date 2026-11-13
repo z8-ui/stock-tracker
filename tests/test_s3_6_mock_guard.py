@@ -1,0 +1,369 @@
+# -*- coding: utf-8 -*-
+"""S3-6 Commit C：旧 Mock 缓存守卫 / P1-A 并发与限流。
+
+这些用例直接走生产 `_sector_cached_get → _cached_get`，不 mock 这两个函数；
+只替换上游 Provider（网络边界）和交易状态。所有缓存写入临时目录。
+"""
+import hashlib
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+import data_service as d
+import routes
+from flask import Flask
+from services.data.base import ProviderResult
+
+
+def mock_rows():
+    return [{"name": "银行", "change": 1.25, "flow": 2.5, "is_mock": True}]
+
+
+def real_rows(n=3):
+    return [{"name": "银行%d" % i, "change": 1.0 + i, "flow": 2.0 + i}
+            for i in range(n)]
+
+
+def failed():
+    return ProviderResult(data=None, source="eastmoney", status="failed",
+                          error={"type": "ProviderNetworkError", "message": "down"})
+
+
+def success(rows=None):
+    rows = real_rows() if rows is None else rows
+    return ProviderResult(data=rows, source="eastmoney", status="success",
+                          asof="2026-11-13", fetched_at=1763000000.0)
+
+
+class MockGuardTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._cache = d._CACHE_FILE
+        self._status = d._market_status
+        self._last = dict(d._LAST_SUCCESS)
+        d._CACHE_FILE = os.path.join(self.tmp.name, "cache.json")
+        d._IN_MEMORY_CACHE.clear()
+        d._LAST_SUCCESS.clear()
+        d._LEGACY_MIGRATION_AT.clear()
+        d._MOCK_REPAIR_LAST.clear()
+        d._MOCK_REPAIR_RESULT.clear()
+        with d._MOCK_REPAIR_LOCK:
+            d._MOCK_REPAIR_INFLIGHT.clear()
+        with d._CACHE_LOCK:
+            d._IN_FLIGHT.clear()
+        d._market_status = lambda: ("交易中", True)
+
+    def tearDown(self):
+        d._CACHE_FILE = self._cache
+        d._market_status = self._status
+        d._IN_MEMORY_CACHE.clear()
+        d._LAST_SUCCESS.clear()
+        d._LAST_SUCCESS.update(self._last)
+        d._LEGACY_MIGRATION_AT.clear()
+        d._MOCK_REPAIR_LAST.clear()
+        d._MOCK_REPAIR_RESULT.clear()
+        with d._MOCK_REPAIR_LOCK:
+            d._MOCK_REPAIR_INFLIGHT.clear()
+        with d._CACHE_LOCK:
+            d._IN_FLIGHT.clear()
+        self.tmp.cleanup()
+
+    def put_cache(self, key, rows, fetched_at=None):
+        ts = time.time() - 120 if fetched_at is None else fetched_at
+        d._cache_update(key, rows, ts)
+        return ts
+
+    def put_memory(self, key, rows, age=0):
+        d._IN_MEMORY_CACHE[key] = {"data": rows, "time": time.time() - age}
+
+    def call(self, key="sector_flow", mode="flow"):
+        trace = {}
+        out = d._sector_cached_get(key, mode, 60, trace=trace)
+        return out, trace
+
+    def cache_bytes(self):
+        if not os.path.exists(d._CACHE_FILE):
+            return None
+        with open(d._CACHE_FILE, "rb") as f:
+            return f.read()
+
+
+class SingleRequestGuard(MockGuardTestBase):
+    def test_memory_mock_rejected_without_upstream(self):
+        self.put_memory("sector_flow", mock_rows())
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            out, trace = self.call()
+        self.assertIsNone(out)
+        self.assertEqual(p.call_count, 1)       # 预检发现污染 → 只做一次强制恢复
+        self.assertTrue(trace.get("mock_rejected"))
+        self.assertEqual(trace.get("served"), "none")
+        meta = d.data_meta("sector_flow", served_from=trace.get("served"), trace=trace, data=out)
+        self.assertEqual(meta["fetch_status"], "failed")   # leader 确实打过上游
+
+    def test_file_mock_rejected_and_file_unchanged_on_failure(self):
+        self.put_cache("sector_flow", mock_rows())
+        before = self.cache_bytes()
+        before_mtime = os.stat(d._CACHE_FILE).st_mtime_ns
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()):
+            out, trace = self.call()
+        self.assertIsNone(out)
+        self.assertTrue(trace.get("mock_rejected"))
+        self.assertEqual(self.cache_bytes(), before)
+        self.assertEqual(os.stat(d._CACHE_FILE).st_mtime_ns, before_mtime)
+
+    def test_legacy_raw_mock_is_rejected(self):
+        # 升级前可能只有裸 list，没有信封和元数据
+        with open(d._CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"sector_flow": mock_rows()}, f, ensure_ascii=False)
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            out, trace = self.call()
+        self.assertIsNone(out)
+        self.assertEqual(p.call_count, 1)
+        self.assertTrue(trace.get("mock_rejected"))
+
+    def test_legitimate_old_cache_without_is_mock_is_not_rejected(self):
+        rows = real_rows()
+        self.put_memory("sector_flow", rows)
+        with mock.patch.object(d, "_sector_provider_result") as p:
+            out, trace = self.call()
+        self.assertEqual(out, rows)
+        self.assertEqual(p.call_count, 0)      # 合法缓存，不发上游
+
+    def test_no_cache_upstream_failure_reports_failed(self):
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            out, trace = self.call()
+        self.assertIsNone(out)
+        self.assertEqual(p.call_count, 1)
+        meta = d.data_meta("sector_flow", served_from=trace.get("served"), trace=trace, data=out)
+        self.assertEqual(meta["fetch_status"], "failed")
+
+    def test_legacy_real_old_cache_failure_returns_old_data(self):
+        old = real_rows()
+        with open(d._CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"sector_flow": old}, f, ensure_ascii=False)
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            out, trace = self.call()
+        self.assertEqual(out, old)
+        self.assertEqual(p.call_count, 1)
+        self.assertFalse(trace.get("mock_rejected"))
+
+    def test_closed_market_file_mock_rejected(self):
+        d._market_status = lambda: ("休市", False)
+        self.put_cache("sector_flow", mock_rows())
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            out, trace = self.call()
+        self.assertIsNone(out)
+        self.assertEqual(p.call_count, 1)
+        self.assertTrue(trace.get("mock_rejected"))
+
+    def test_stale_real_memory_uses_swr_not_guard(self):
+        old = real_rows()
+        self.put_memory("sector_flow", old, age=3600)
+        with mock.patch.object(d, "_sector_provider_result") as p, \
+             mock.patch.object(d, "_spawn_refresh") as swr:
+            out, trace = self.call()
+        self.assertEqual(out, old)
+        self.assertEqual(p.call_count, 0)
+        self.assertEqual(swr.call_count, 1)
+        self.assertFalse(trace.get("mock_rejected"))
+
+    def test_meta_mock_with_matching_data_is_rejected(self):
+        rows = mock_rows()
+        ts = self.put_cache("sector_flow", rows)
+        d._cache_update("sector_flow", rows, ts, meta={
+            "schema": d._META_SCHEMA, "data_hash": d._fingerprint(rows),
+            "fetched_at": ts, "is_mock": True, "completeness": "complete",
+            "rows": 1, "total": 1,
+        })
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()):
+            out, trace = self.call()
+        self.assertIsNone(out)
+        self.assertTrue(trace.get("mock_rejected"))
+
+    def test_meta_mock_with_wrong_hash_does_not_kill_new_real_data(self):
+        real = real_rows()
+        ts = self.put_cache("sector_flow", real)
+        # 旧 meta 声称 mock，但 hash 对不上这份真实数据 → 不能误杀
+        d._cache_update("sector_flow", real, ts, meta={
+            "schema": d._META_SCHEMA, "data_hash": "deadbeef",
+            "fetched_at": ts, "is_mock": True, "completeness": "complete",
+            "rows": len(real), "total": len(real),
+        })
+        with mock.patch.object(d, "_sector_provider_result", return_value=success()) as p:
+            out, trace = self.call()
+        self.assertEqual(out, real_rows())
+        self.assertFalse(trace.get("mock_rejected"))
+        self.assertEqual(p.call_count, 1)      # 元数据失配触发既有安全刷新，不是 Mock 误杀
+
+    def test_swr_is_not_started_for_stale_memory_mock(self):
+        self.put_memory("sector_flow", mock_rows(), age=3600)
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p, \
+             mock.patch.object(d, "_spawn_refresh") as swr:
+            out, trace = self.call()
+        self.assertIsNone(out)
+        self.assertEqual(p.call_count, 1)
+        self.assertEqual(swr.call_count, 0)    # 不走 SWR，避免后台与同步恢复同时打上游
+
+    def test_successful_repair_writes_real_data_and_stops_calling(self):
+        self.put_memory("sector_flow", mock_rows(), age=3600)
+        self.put_cache("sector_flow", mock_rows())
+        with mock.patch.object(d, "_sector_provider_result", return_value=success()) as p:
+            out, trace = self.call()
+            self.assertEqual(out, real_rows())
+            self.assertEqual(p.call_count, 1)
+            out2, trace2 = self.call()
+        self.assertEqual(out2, real_rows())
+        self.assertEqual(p.call_count, 1)      # 真实数据已写回，后续命中缓存
+        self.assertFalse(trace2.get("mock_rejected"))
+
+
+class SectorApiGuard(MockGuardTestBase):
+    def setUp(self):
+        super().setUp()
+        self.app = Flask(__name__)
+        self.app.register_blueprint(routes.bp)
+        self.client = self.app.test_client()
+
+    def test_sector_valuation_mock_rejected_headers_and_no_data(self):
+        self.put_memory("sector_valuation", mock_rows())
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            r = self.client.get("/api/sector-valuation")
+        body = r.get_json()
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(body["code"], 500)
+        self.assertNotIn("data", body)
+        self.assertEqual(r.headers.get("X-Data-Fetch-Status"), "failed")
+        self.assertEqual(r.headers.get("X-Data-Served-From"), "none")
+        self.assertEqual(p.call_count, 1)
+
+
+class ConcurrencyGuard(MockGuardTestBase):
+    def _run_workers(self, n, key="sector_flow", mode="flow", release_after=0.35):
+        barrier = threading.Barrier(n)
+        started = threading.Event()
+        release = threading.Event()
+        results = []
+        errors = []
+
+        def provider(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            return failed()
+
+        def worker():
+            try:
+                barrier.wait(5)
+                trace = {}
+                out = d._sector_cached_get(key, mode, 60, trace=trace)
+                results.append((out, trace))
+            except Exception as e:     # pragma: no cover - 失败时把异常带回主线程
+                errors.append(e)
+
+        with mock.patch.object(d, "_sector_provider_result", side_effect=provider) as p:
+            threads = [threading.Thread(target=worker) for _ in range(n)]
+            for t in threads:
+                t.start()
+            self.assertTrue(started.wait(5), "leader 未进入上游")
+            time.sleep(release_after)
+            release.set()
+            for t in threads:
+                t.join(5)
+            return p.call_count, results, errors
+
+    def test_8_same_key_mock_fallback_concurrent(self):
+        self.put_memory("sector_flow", mock_rows())
+        count, results, errors = self._run_workers(8)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 8)
+        self.assertEqual(count, 1, "8 并发同 key 只允许 1 次同步上游")
+        self.assertTrue(all(out is None for out, _ in results))
+        leader = [t for _, t in results if t.get("fetch_failed")]
+        waiters = [t for _, t in results if not t.get("fetch_failed")]
+        self.assertEqual(len(leader), 1)
+        self.assertEqual(len(waiters), 7)
+        statuses = [d.data_meta("sector_flow", served_from=t.get("served"), trace=t,
+                                data=None)["fetch_status"] for _, t in results]
+        self.assertEqual(statuses.count("failed"), 1)
+        self.assertEqual(statuses.count("not_attempted"), 7)
+        for t in waiters:
+            self.assertFalse(t.get("fetch_failed"))
+
+    def test_8_same_key_mock_cache_closed_market(self):
+        d._market_status = lambda: ("休市", False)
+        self.put_memory("sector_flow", mock_rows())
+        count, results, errors = self._run_workers(8)
+        self.assertEqual(errors, [])
+        self.assertEqual(count, 1)
+        self.assertTrue(all(out is None for out, _ in results))
+
+    def test_multi_wave_failed_refresh_throttled(self):
+        self.put_memory("sector_flow", mock_rows())
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            self.call()
+            self.assertEqual(p.call_count, 1)
+            # 冷却期内再打几波：不得重新触发
+            for _ in range(5):
+                out, trace = self.call()
+                self.assertIsNone(out)
+                self.assertTrue(trace.get("mock_rejected") or trace.get("fetch_not_attempted"))
+            self.assertEqual(p.call_count, 1)
+            # 冷却结束后才允许一次新的 leader
+            d._MOCK_REPAIR_LAST["sector_flow"] -= d._MOCK_REPAIR_COOLDOWN + 1
+            self.call()
+            self.assertEqual(p.call_count, 2)
+            self.call()
+            self.assertEqual(p.call_count, 2)
+
+    def test_leader_failed_waiter_not_attempted_and_no_shared_result(self):
+        self.put_memory("sector_flow", mock_rows())
+        count, results, errors = self._run_workers(8)
+        self.assertEqual(errors, [])
+        self.assertEqual(count, 1)
+        for out, trace in results:
+            self.assertIsNone(out)
+            self.assertNotIn("res", trace)     # trace 只能有协调事实，不能塞 ProviderResult
+        waiters = [t for _, t in results if not t.get("fetch_failed")]
+        self.assertTrue(waiters)
+        for t in waiters:
+            meta = d.data_meta("sector_flow", served_from=t.get("served"), trace=t, data=None)
+            self.assertEqual(meta["fetch_status"], "not_attempted")
+
+    def test_different_keys_independent(self):
+        self.put_memory("sector_flow", mock_rows())
+        self.put_memory("sector_valuation", mock_rows())
+        barrier = threading.Barrier(2)
+        started = threading.Event()
+        release = threading.Event()
+        counts = {"flow": 0, "valuation": 0}
+        lock = threading.Lock()
+
+        def provider(mode=None, **kwargs):
+            with lock:
+                counts[mode] = counts.get(mode, 0) + 1
+            started.set()
+            release.wait(5)
+            return failed()
+
+        def worker(key, mode):
+            barrier.wait(5)
+            d._sector_cached_get(key, mode, 60, trace={})
+
+        with mock.patch.object(d, "_sector_provider_result", side_effect=provider):
+            ts = [threading.Thread(target=worker, args=("sector_flow", "flow")),
+                  threading.Thread(target=worker, args=("sector_valuation", "valuation"))]
+            for t in ts:
+                t.start()
+            self.assertTrue(started.wait(5))
+            time.sleep(0.2)
+            release.set()
+            for t in ts:
+                t.join(5)
+        self.assertEqual(counts, {"flow": 1, "valuation": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -104,7 +104,6 @@ class SectorCacheTestBase(unittest.TestCase):
         d._IN_MEMORY_CACHE.clear()
         d._LAST_SUCCESS.clear()
         d._LEGACY_MIGRATION_AT.clear()
-        d._SECTOR_LAST_RESULT.clear()
         with d._CACHE_LOCK:
             d._IN_FLIGHT.clear()
         d._market_status = lambda: ("交易中", True)

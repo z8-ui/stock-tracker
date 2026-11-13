@@ -50,7 +50,7 @@ class ProviderEmpty(ProviderError):
 
 
 class ProviderUnavailable(ProviderError):
-    """数据源未注册 / 主动关闭（例如模拟兜底被 ALLOW_MOCK_FALLBACK 关掉）。"""
+    """数据源未注册 / 主动关闭（例如功能开关关闭）。"""
 
     status = "unavailable"
 
