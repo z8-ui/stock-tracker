@@ -10,7 +10,7 @@
   "headers": {
     "User-Agent": "Mozilla/5.0"
   },
-  "source_ref": "data_service.py:1164-1167",
+  "source_ref": "services/data/providers/tencent.py:200",
   "note": "http 会 302 到 https；redirect 链记进 meta.final_url / redirect_chain",
   "depends_on": null,
   "requested_at": "2026-11-10T20:44:49+08:00",

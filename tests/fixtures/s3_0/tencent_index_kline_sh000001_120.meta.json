@@ -1,0 +1,54 @@
+{
+  "key": "tencent_index_kline_sh000001_120",
+  "source": "tencent",
+  "interface": "web.ifzq fqkline 指数日K（sh000001, qfq）",
+  "method": "GET",
+  "url": "http://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+  "params": {
+    "param": "sh000001,day,2026-03-18,2026-11-13,120,qfq"
+  },
+  "headers": {
+    "User-Agent": "Mozilla/5.0"
+  },
+  "source_ref": "services/data/providers/tencent.py:200",
+  "note": "S3-6 设计复审批准的 120 根真实报文；由 LIVE 原始报文转存，未改写字节；旧 30 根夹具保留不动。",
+  "requested_at": "2026-11-13T20:45:00+08:00",
+  "http_status": 200,
+  "content_type": "application/json",
+  "bytes": 10694,
+  "sha256": "ede0be992581d7d46093ad396d5c2cd5273347da43f214ed78c25ef7505a7cf7",
+  "row_count": 120,
+  "data_date": "2026-11-13",
+  "first_row": [
+    "2026-05-21",
+    "4174.380",
+    "4077.280",
+    "4199.530",
+    "4074.220",
+    "727218701.000"
+  ],
+  "last_row": [
+    "2026-11-13",
+    "3658.720",
+    "3634.350",
+    "3669.440",
+    "3623.840",
+    "472293657.000"
+  ],
+  "raw_file": "tencent_index_kline_sh000001_120.raw",
+  "status": "CAPTURED",
+  "derived": {
+    "row_count": 120,
+    "data_date": "2026-11-13",
+    "kline_field_len": 6
+  },
+  "finished_at": "2026-11-13T21:30:00+08:00",
+  "meta_schema_version": 1,
+  "capture_env": {
+    "host": "localhost",
+    "platform": "WSL2",
+    "python": "3.12.3",
+    "repo": "/mnt/d/stock-tracker",
+    "git_head": "fe255a14c123bf80380dca4d172a13db8f1b1b04"
+  }
+}

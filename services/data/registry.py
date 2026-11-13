@@ -97,6 +97,7 @@ from .providers import eastmoney_f10 as _emf10      # noqa: E402
 from .providers import eastmoney_industry_pe as _emindpe  # noqa: E402
 
 tencent_quote = register(_tencent.TencentQuoteProvider())
+tencent_kline = register(_tencent.TencentKlineProvider())
 eastmoney_flow = register(_emflow.EastMoneyFlowProvider())
 eastmoney_sector = register(_emsector.EastmoneySectorProvider())
 eastmoney_f10 = register(_emf10.EastMoneyF10Provider())

@@ -2448,28 +2448,19 @@ def _classify_market(classify, code, mkt_num):
 #  7. 指数历史K线（腾讯 - 用于EMA/斐波那契计算）
 # ==============================================================
 
+def get_index_history_result(index_code, days=30):
+    """指数历史 K 线结果（请求局部）：Provider 状态/时间随数据一起返回。
+
+    S3-6：只调用一次 Provider，不做缓存、不写模块级共享状态。
+    旧调用者请用 get_index_history()，它保持 list|None。
+    """
+    return _providers.call("tencent_kline", index_code, days)
+
+
 def get_index_history(index_code, days=30):
-    """获取指数历史K线"""
-    market = "sh" if index_code.startswith("0") or index_code.startswith("6") else "sz"
-    end = datetime.now().strftime("%Y-%m-%d")
-    start = (datetime.now() - timedelta(days=days * 2)).strftime("%Y-%m-%d")
-    
-    url = "http://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-    try:
-        resp = requests.get(url, params={"param": f"{market}{index_code},day,{start},{end},{days},qfq"},
-                          headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-        data = resp.json()
-        if not data.get("data"): return _mock_index_history(index_code, days) if ALLOW_MOCK_FALLBACK else None
-        
-        klines = (data["data"].get(f"{market}{index_code}", {}).get("day", []) or
-                  data["data"].get(f"{market}{index_code}", {}).get("qfqday", []))
-        if not klines or len(klines) < 5: return _mock_index_history(index_code, days) if ALLOW_MOCK_FALLBACK else None
-        
-        return [{"date": k[0], "open": round(float(k[1]), 2), "close": round(float(k[2]), 2),
-                 "high": round(float(k[3]), 2), "low": round(float(k[4]), 2),
-                 "volume": int(float(k[5])) if len(k) > 5 else 0} for k in klines]
-    except:
-        return _mock_index_history(index_code, days) if ALLOW_MOCK_FALLBACK else None
+    """获取指数历史 K 线（兼容入口）——只返回 list|None，旧调用者不变。"""
+    res = get_index_history_result(index_code, days)
+    return res.data if res.ok() else None
 
 
 def _mock_index_history(index_code, days=30):
