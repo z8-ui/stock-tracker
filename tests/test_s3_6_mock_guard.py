@@ -80,6 +80,10 @@ class MockGuardTestBase(unittest.TestCase):
     def put_memory(self, key, rows, age=0):
         d._IN_MEMORY_CACHE[key] = {"data": rows, "time": time.time() - age}
 
+    def put_trusted_memory(self, key, rows, age=0):
+        # 模拟成功 Provider 写入的内存版本（含 verified/hash）
+        d._IN_MEMORY_CACHE[key] = d._memory_entry(rows, time.time() - age)
+
     def call(self, key="sector_flow", mode="flow"):
         trace = {}
         out = d._sector_cached_get(key, mode, 60, trace=trace)
@@ -208,6 +212,44 @@ class SingleRequestGuard(MockGuardTestBase):
         self.assertEqual(p.call_count, 1)
         self.assertEqual(swr.call_count, 0)    # 不走 SWR，避免后台与同步恢复同时打上游
 
+    def test_successful_repair_write_failure_then_second_request_uses_real_memory(self):
+        """P1 r2：磁盘 Mock + 恢复成功但落盘失败；第二次必须读真实内存，不碰文件。"""
+        self.put_cache("sector_flow", mock_rows())
+        before = self.cache_bytes()
+        before_mtime = os.stat(d._CACHE_FILE).st_mtime_ns
+        with mock.patch.object(d, "_sector_provider_result", return_value=success()) as p, \
+                mock.patch.object(d, "_cache_update", return_value=False):
+            first, t1 = self.call()
+            second, t2 = self.call()
+        self.assertEqual(len(first), 3)
+        self.assertEqual(len(second), 3)
+        self.assertEqual(p.call_count, 1, "第二次不得重新打上游")
+        self.assertEqual(self.cache_bytes(), before)
+        self.assertEqual(os.stat(d._CACHE_FILE).st_mtime_ns, before_mtime)
+        self.assertTrue(t1.get("persisted") is False)
+        self.assertEqual(t2.get("served"), "memory")
+        self.assertTrue(t2.get("verified_memory"))
+        self.assertTrue(t2.get("fetch_not_attempted"))
+        meta = d.data_meta("sector_flow", served_from=t2.get("served"), trace=t2, data=second)
+        self.assertEqual(meta["fetch_status"], "not_attempted")
+        self.assertEqual(meta["rows"], 3)
+        self.assertFalse(meta["is_mock"])
+
+    def test_mock_file_with_newer_real_memory_not_rejected(self):
+        """P1 r2：内存已有可信真实数据时，旧文件 Mock 不能反向屏蔽它。"""
+        self.put_cache("sector_flow", mock_rows())
+        self.put_trusted_memory("sector_flow", real_rows(), age=1)
+        before = self.cache_bytes()
+        before_mtime = os.stat(d._CACHE_FILE).st_mtime_ns
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            out, trace = self.call()
+        self.assertEqual(len(out), 3)
+        self.assertEqual(p.call_count, 0, "已验证内存命中不得打上游")
+        self.assertEqual(trace.get("served"), "memory")
+        self.assertTrue(trace.get("verified_memory"))
+        self.assertEqual(self.cache_bytes(), before)
+        self.assertEqual(os.stat(d._CACHE_FILE).st_mtime_ns, before_mtime)
+
     def test_successful_repair_writes_real_data_and_stops_calling(self):
         self.put_memory("sector_flow", mock_rows(), age=3600)
         self.put_cache("sector_flow", mock_rows())
@@ -273,6 +315,59 @@ class ConcurrencyGuard(MockGuardTestBase):
             for t in threads:
                 t.join(5)
             return p.call_count, results, errors
+
+    def test_successful_repair_8_waiters_request_local_status(self):
+        """P2 r2：成功恢复仍只 1 次 Provider；7 个 waiter 本次请求记 not_attempted。"""
+        self.put_memory("sector_flow", mock_rows())
+        n = 8
+        barrier = threading.Barrier(n)
+        started = threading.Event()
+        release = threading.Event()
+        results, errors = [], []
+
+        def provider(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            return success()
+
+        def worker():
+            try:
+                barrier.wait(5)
+                trace = {}
+                out = d._sector_cached_get("sector_flow", "flow", 60, trace=trace)
+                results.append((out, trace))
+            except Exception as e:     # pragma: no cover
+                errors.append(e)
+
+        with mock.patch.object(d, "_sector_provider_result", side_effect=provider) as p:
+            threads = [threading.Thread(target=worker) for _ in range(n)]
+            for t in threads:
+                t.start()
+            self.assertTrue(started.wait(5), "leader 未进入上游")
+            time.sleep(0.35)
+            release.set()
+            for t in threads:
+                t.join(5)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), n)
+        self.assertEqual(p.call_count, 1, "8 并发成功恢复只允许 1 次 Provider")
+        leaders = [(out, t) for out, t in results if t.get("served") == "network"]
+        followers = [(out, t) for out, t in results if t.get("served") == "memory"]
+        self.assertEqual(len(leaders), 1)
+        self.assertEqual(len(followers), 7)
+        for out, trace in followers:
+            self.assertFalse(trace.get("fetch_failed"))
+            self.assertTrue(trace.get("fetch_not_attempted"))
+            meta = d.data_meta("sector_flow", served_from=trace.get("served"),
+                               trace=trace, data=out)
+            self.assertEqual(meta["fetch_status"], "not_attempted")
+            self.assertEqual(meta["rows"], 3)
+            self.assertFalse(meta["is_mock"])
+        for out, trace in leaders:
+            meta = d.data_meta("sector_flow", served_from=trace.get("served"),
+                               trace=trace, data=out)
+            self.assertEqual(meta["fetch_status"], "success")
+            self.assertEqual(meta["rows"], 3)
 
     def test_8_same_key_mock_fallback_concurrent(self):
         self.put_memory("sector_flow", mock_rows())

@@ -286,6 +286,8 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
         if served == "file_fallback":
             out["freshness"] = "stale"
             out["fetch_status"] = "failed"
+        if trace.get("fetch_not_attempted") and served_data is not None:
+            out["fetch_status"] = "not_attempted"
         return out
 
     record = record if isinstance(record, dict) else {}
@@ -314,6 +316,10 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
     out["freshness"] = _freshness_of(out["fetched_at"], served)
     if served == "file_fallback":
         out["fetch_status"] = "failed"      # 本次抓取失败后才退回的旧数据
+    if trace.get("fetch_not_attempted") and served_data is not None:
+        # 等待 leader 恢复/读已验证内存：数据本身可能来自成功抓取，
+        # 但“本次请求是否调用 Provider”必须按请求维度如实记为 not_attempted。
+        out["fetch_status"] = "not_attempted"
     return out
 
 
@@ -418,6 +424,20 @@ def _get_from_cache(key):
     return None
 
 
+def _memory_entry(value, ts):
+    """构造可验证的内存条目：只有成功 Provider 写入才带 verified 标记。
+
+    verified 只代表“这份内存值由一次已通过校验的抓取产生”，不是全局抓取状态；
+    hash 用来防止测试/其他代码随后原地篡改同一条目仍被当成真实数据。
+    """
+    return {
+        "data": value,
+        "time": ts,
+        "verified": True,
+        "verified_hash": _fingerprint(value),
+    }
+
+
 def _set_in_cache(key, data):
     _IN_MEMORY_CACHE[key] = {'data': data, 'time': time.time()}
 
@@ -514,7 +534,7 @@ def _spawn_refresh(cache_key, fetcher, validate_fn, meta_fn=None):
                 else:
                     _cache_update(cache_key, fresh, ts)
                 with _CACHE_LOCK:
-                    _IN_MEMORY_CACHE[cache_key] = {"data": fresh, "time": ts}
+                    _IN_MEMORY_CACHE[cache_key] = _memory_entry(fresh, ts)
                     _LAST_SUCCESS[cache_key] = ts
         except Exception:
             pass          # 后台刷新失败不影响前台：旧内存/文件缓存原样保留
@@ -673,7 +693,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
 
     def _store(value, ts=None):
         ts = ts if ts is not None else now
-        _IN_MEMORY_CACHE[cache_key] = {"data": value, "time": ts}
+        _IN_MEMORY_CACHE[cache_key] = _memory_entry(value, ts)
         _LAST_SUCCESS[cache_key] = ts
         # 旁路元数据与业务数据同一次落盘（S3-3B）；生成失败也不能影响主流程，
         # 但必须**同一次**把旧元数据删掉 —— 否则"新数据 + 旧元数据"可能因内容
@@ -1089,11 +1109,19 @@ _MOCK_REPAIR_COOLDOWN = 30.0        # 失败后 30s 内不重复打上游
 _MOCK_REPAIR_WAIT = 10.0
 
 
-def _sector_cache_looks_mock(cache_key):
-    """读时守卫：内存、文件数据、可信旁路元数据任一声明 Mock 即视为污染。"""
+def _memory_verified_real(cache_key):
+    """只有“成功抓取写入 + 内容未被替换 + 无 Mock 标记”的内存才可用于跳过文件 Mock。"""
     mem = _IN_MEMORY_CACHE.get(cache_key)
-    if isinstance(mem, dict) and _has_mock_rows(mem.get("data")):
-        return True
+    if not isinstance(mem, dict) or mem.get("verified") is not True:
+        return False
+    value = mem.get("data")
+    if value is None or _has_mock_rows(value):
+        return False
+    return mem.get("verified_hash") == _fingerprint(value)
+
+
+def _sector_file_meta_mock(cache_key):
+    """只检查文件数据/可信元数据，供内存已验证真实时做局部判断。"""
     try:
         value, fetched_at = _cache_payload(cache_key)
     except Exception:
@@ -1102,9 +1130,46 @@ def _sector_cache_looks_mock(cache_key):
         return True
     record = _meta_record(cache_key)
     if isinstance(record, dict) and record.get("is_mock"):
-        # 元数据只在确实描述这份数据时采信，避免旧 meta 误杀新数据
         return _meta_trust(record, value, fetched_at) == "ok"
     return False
+
+
+def _serve_verified_memory(cache_key, trace=None):
+    """文件仍旧 Mock、但内存已有可验证真实数据时，按内存返回，不再打上游。"""
+    mem = _IN_MEMORY_CACHE[cache_key]
+    value = mem["data"]
+    if isinstance(value, dict):
+        value = dict(value)
+        ts = mem.get("time")
+        value["_asof"] = ts
+        value["_asof_known"] = ts is not None
+        value["_age_sec"] = round(time.time() - ts, 1) if ts else None
+        value["_stale"] = False
+        value["_stale_reason"] = ""
+        value["_market_status"] = _market_status()[0]
+        value["_source"] = "eastmoney_sector"
+    if trace is not None:
+        trace["served"] = "memory"
+        trace["version"] = mem.get("time")
+        trace["verified_memory"] = True
+        trace["fetch_not_attempted"] = True   # 本次请求没有调用 Provider
+    return value
+
+
+def _sector_cache_looks_mock(cache_key):
+    """读时守卫：内存、文件数据、可信旁路元数据任一声明 Mock 即视为污染。
+
+    例外：内存已持有“成功 Provider 写入且 hash 未被替换”的真实数据时，
+    文件里的旧 Mock 不能反过来屏蔽这份真实数据；此时返回 False，
+    由 _sector_cached_get 走 _serve_verified_memory，绝不再读文件 Mock。
+    """
+    mem = _IN_MEMORY_CACHE.get(cache_key)
+    if isinstance(mem, dict) and _has_mock_rows(mem.get("data")):
+        return True
+    if _memory_verified_real(cache_key):
+        return False
+    return _sector_file_meta_mock(cache_key)
+
 
 
 def _sector_cached_get(cache_key, mode, ttl, trace=None):
@@ -1172,6 +1237,7 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
             if recovered is not None and not _has_mock_rows(recovered):
                 if trace is not None:
                     trace["served"] = "memory"
+                    trace["fetch_not_attempted"] = True   # follower 本身没有调 Provider
                 return recovered
             return _reject_mock()
         try:
@@ -1190,6 +1256,10 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
             with _MOCK_REPAIR_LOCK:
                 _MOCK_REPAIR_INFLIGHT.pop(cache_key, None)
                 evt.set()
+
+    if _memory_verified_real(cache_key) and _sector_file_meta_mock(cache_key):
+        # 成功恢复后的内存真实数据仍在；旧文件/旧 meta 的 Mock 不能把它重新挡住。
+        return _serve_verified_memory(cache_key, trace)
 
     if _sector_cache_looks_mock(cache_key):
         return _repair_mock()
