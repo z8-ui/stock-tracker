@@ -286,8 +286,12 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
         if served == "file_fallback":
             out["freshness"] = "stale"
             out["fetch_status"] = "failed"
-        if trace.get("fetch_not_attempted") and served_data is not None:
+        if trace.get("fetch_failed") and served_data is not None:
+            out["fetch_status"] = "failed"
+        elif trace.get("fetch_not_attempted") and served_data is not None:
             out["fetch_status"] = "not_attempted"
+        if trace.get("stale") and served_data is not None:
+            out["freshness"] = "stale"
         return out
 
     record = record if isinstance(record, dict) else {}
@@ -316,10 +320,14 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
     out["freshness"] = _freshness_of(out["fetched_at"], served)
     if served == "file_fallback":
         out["fetch_status"] = "failed"      # 本次抓取失败后才退回的旧数据
-    if trace.get("fetch_not_attempted") and served_data is not None:
+    if trace.get("fetch_failed") and served_data is not None:
+        out["fetch_status"] = "failed"
+    elif trace.get("fetch_not_attempted") and served_data is not None:
         # 等待 leader 恢复/读已验证内存：数据本身可能来自成功抓取，
         # 但“本次请求是否调用 Provider”必须按请求维度如实记为 not_attempted。
         out["fetch_status"] = "not_attempted"
+    if trace.get("stale") and served_data is not None:
+        out["freshness"] = "stale"
     return out
 
 
@@ -1134,7 +1142,7 @@ def _sector_file_meta_mock(cache_key):
     return False
 
 
-def _serve_verified_memory(cache_key, trace=None):
+def _serve_verified_memory(cache_key, trace=None, stale=False, attempted_failed=False):
     """文件仍旧 Mock、但内存已有可验证真实数据时，按内存返回，不再打上游。"""
     mem = _IN_MEMORY_CACHE[cache_key]
     value = mem["data"]
@@ -1144,15 +1152,20 @@ def _serve_verified_memory(cache_key, trace=None):
         value["_asof"] = ts
         value["_asof_known"] = ts is not None
         value["_age_sec"] = round(time.time() - ts, 1) if ts else None
-        value["_stale"] = False
-        value["_stale_reason"] = ""
+        value["_stale"] = bool(stale)
+        value["_stale_reason"] = "内存真实数据已超过 TTL" if stale else ""
         value["_market_status"] = _market_status()[0]
         value["_source"] = "eastmoney_sector"
     if trace is not None:
         trace["served"] = "memory"
         trace["version"] = mem.get("time")
         trace["verified_memory"] = True
-        trace["fetch_not_attempted"] = True   # 本次请求没有调用 Provider
+        if attempted_failed:
+            trace["fetch_failed"] = True       # 本请求确实尝试过上游且失败
+        else:
+            trace["fetch_not_attempted"] = True  # 本次请求没有调用 Provider
+        if stale:
+            trace["stale"] = True
     return value
 
 
@@ -1217,13 +1230,19 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
             trace["fetch_not_attempted"] = True
         return None
 
-    def _repair_mock():
-        """返回真实数据或 None；同一 key 同时最多一个 leader 打上游。"""
+    def _repair_mock(allow_stale_fallback=False):
+        """返回真实数据或 None；同一 key 同时最多一个 leader 打上游。
+
+        allow_stale_fallback：过期已验证内存场景。失败/冷却时返回旧真实内存
+        （trace.stale=True），而不是返回 None，也绝不返回旧文件 Mock。
+        """
         leader = False
         evt = None
         with _MOCK_REPAIR_LOCK:
             last = _MOCK_REPAIR_LAST.get(cache_key, 0.0)
             if time.time() - last < _MOCK_REPAIR_COOLDOWN:
+                if allow_stale_fallback and _memory_verified_real(cache_key):
+                    return _serve_verified_memory(cache_key, trace, stale=True)
                 return _reject_mock()
             evt = _MOCK_REPAIR_INFLIGHT.get(cache_key)
             if evt is None:
@@ -1239,6 +1258,8 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
                     trace["served"] = "memory"
                     trace["fetch_not_attempted"] = True   # follower 本身没有调 Provider
                 return recovered
+            if allow_stale_fallback and _memory_verified_real(cache_key):
+                return _serve_verified_memory(cache_key, trace, stale=True)
             return _reject_mock()
         try:
             try:
@@ -1251,15 +1272,30 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
                 _MOCK_REPAIR_LAST[cache_key] = time.time()
                 if out is not None:
                     _MOCK_REPAIR_RESULT[cache_key] = out
-            return out if out is not None else _reject_mock()
+            if out is not None:
+                return out
+            if allow_stale_fallback and _memory_verified_real(cache_key):
+                return _serve_verified_memory(cache_key, trace, stale=True,
+                                               attempted_failed=True)
+            return _reject_mock()
         finally:
             with _MOCK_REPAIR_LOCK:
                 _MOCK_REPAIR_INFLIGHT.pop(cache_key, None)
                 evt.set()
 
     if _memory_verified_real(cache_key) and _sector_file_meta_mock(cache_key):
-        # 成功恢复后的内存真实数据仍在；旧文件/旧 meta 的 Mock 不能把它重新挡住。
-        return _serve_verified_memory(cache_key, trace)
+        # 合法真实内存优先于旧文件 Mock；但仍必须遵守缓存 TTL。
+        mem = _IN_MEMORY_CACHE[cache_key]
+        ttl_eff = ttl or _IN_MEMORY_TTL
+        age = max(0.0, time.time() - (mem.get("time") or 0))
+        fresh = age < ttl_eff
+        trading = _market_status()[1]
+        if fresh or not trading:
+            # TTL 内/休市：直接返回已验证内存，不读文件 Mock、不打上游。
+            return _serve_verified_memory(cache_key, trace, stale=not fresh)
+        # 交易中且过期：进入受控刷新，单键只允许一个 leader 打上游；
+        # 失败/冷却时返回旧真实内存并标 stale，绝不返回旧 Mock。
+        return _repair_mock(allow_stale_fallback=True)
 
     if _sector_cache_looks_mock(cache_key):
         return _repair_mock()

@@ -283,6 +283,149 @@ class SectorApiGuard(MockGuardTestBase):
         self.assertEqual(p.call_count, 1)
 
 
+class ExpiredVerifiedMemory(MockGuardTestBase):
+    """r3：已验证真实内存也必须遵守 TTL；过期后受控刷新/合并，不返回旧 Mock。"""
+
+    def test_T1_fresh_verified_memory_with_mock_file_uses_memory(self):
+        self.put_cache("sector_flow", mock_rows())
+        self.put_trusted_memory("sector_flow", real_rows(), age=1)
+        before = self.cache_bytes()
+        before_mtime = os.stat(d._CACHE_FILE).st_mtime_ns
+        with mock.patch.object(d, "_sector_provider_result", return_value=success()) as p:
+            out, trace = self.call()
+        self.assertEqual(len(out), 3)
+        self.assertEqual(p.call_count, 0)
+        self.assertEqual(trace.get("served"), "memory")
+        self.assertFalse(trace.get("stale"))
+        self.assertEqual(self.cache_bytes(), before)
+        self.assertEqual(os.stat(d._CACHE_FILE).st_mtime_ns, before_mtime)
+
+    def test_T2_expired_verified_memory_triggers_refresh(self):
+        self.put_cache("sector_flow", mock_rows())
+        self.put_trusted_memory("sector_flow", real_rows(), age=3600)
+        with mock.patch.object(d, "_sector_provider_result", return_value=success()) as p:
+            out, trace = self.call()
+        self.assertEqual(p.call_count, 1, "过期后必须至少触发一次真实刷新")
+        self.assertEqual(len(out), 3)
+        self.assertEqual(trace.get("served"), "network")
+        meta = d.data_meta("sector_flow", served_from=trace.get("served"),
+                           trace=trace, data=out)
+        self.assertEqual(meta["fetch_status"], "success")
+        self.assertFalse(meta["is_mock"])
+
+    def test_T3_expired_verified_memory_failure_falls_back_stale_not_mock(self):
+        self.put_cache("sector_flow", mock_rows())
+        self.put_trusted_memory("sector_flow", real_rows(), age=3600)
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            first, t1 = self.call()
+            second, t2 = self.call()
+            # 冷却不是永久熔断：冷却过期后允许重新尝试一次。
+            d._MOCK_REPAIR_LAST["sector_flow"] -= d._MOCK_REPAIR_COOLDOWN + 1
+            third, t3 = self.call()
+        self.assertEqual(p.call_count, 2)
+        self.assertEqual(len(first), 3)
+        self.assertEqual(len(second), 3)
+        self.assertEqual(len(third), 3)
+        self.assertTrue(t3.get("stale"))
+        m1 = d.data_meta("sector_flow", served_from=t1.get("served"), trace=t1, data=first)
+        m2 = d.data_meta("sector_flow", served_from=t2.get("served"), trace=t2, data=second)
+        self.assertEqual(m1["fetch_status"], "failed")
+        self.assertEqual(m1["freshness"], "stale")
+        self.assertEqual(m2["fetch_status"], "not_attempted")
+        self.assertEqual(m2["freshness"], "stale")
+        self.assertFalse(m1["is_mock"])
+        self.assertFalse(m2["is_mock"])
+
+    def test_T4_expired_verified_memory_8_waiters_single_flight(self):
+        self.put_cache("sector_flow", mock_rows())
+        self.put_trusted_memory("sector_flow", real_rows(), age=3600)
+        n = 8
+        barrier = threading.Barrier(n)
+        started = threading.Event()
+        release = threading.Event()
+        results, errors = [], []
+
+        def provider(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            return success()
+
+        def worker():
+            try:
+                barrier.wait(5)
+                trace = {}
+                out = d._sector_cached_get("sector_flow", "flow", 60, trace=trace)
+                results.append((out, trace))
+            except Exception as e:     # pragma: no cover
+                errors.append(e)
+
+        with mock.patch.object(d, "_sector_provider_result", side_effect=provider) as p:
+            threads = [threading.Thread(target=worker) for _ in range(n)]
+            for t in threads:
+                t.start()
+            self.assertTrue(started.wait(5))
+            time.sleep(0.35)
+            release.set()
+            for t in threads:
+                t.join(5)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), n)
+        self.assertEqual(p.call_count, 1, "过期内存 8 并发只允许 1 次上游")
+        self.assertTrue(all(out is not None and len(out) == 3 for out, _ in results))
+        leaders = [(out, t) for out, t in results if t.get("served") == "network"]
+        followers = [(out, t) for out, t in results if t.get("served") == "memory"]
+        self.assertEqual(len(leaders), 1)
+        self.assertEqual(len(followers), 7)
+        for out, t in followers:
+            self.assertTrue(t.get("fetch_not_attempted"))
+            meta = d.data_meta("sector_flow", served_from=t.get("served"), trace=t, data=out)
+            self.assertEqual(meta["fetch_status"], "not_attempted")
+            self.assertFalse(meta["is_mock"])
+
+    def test_T5_expired_after_write_failure_can_refresh_again(self):
+        self.put_cache("sector_flow", mock_rows())
+        self.put_trusted_memory("sector_flow", real_rows(), age=3600)
+        before = self.cache_bytes()
+        before_mtime = os.stat(d._CACHE_FILE).st_mtime_ns
+        with mock.patch.object(d, "_sector_provider_result", return_value=success()) as p, \
+                mock.patch.object(d, "_cache_update", return_value=False):
+            first, _ = self.call()
+            mem = d._IN_MEMORY_CACHE["sector_flow"]
+            mem["time"] = time.time() - 3600       # 模拟 TTL 再次过期
+            d._MOCK_REPAIR_LAST["sector_flow"] = 0  # 冷却已过，允许下一次刷新
+            second, t2 = self.call()
+        self.assertEqual(p.call_count, 2)
+        self.assertEqual(len(first), 3)
+        self.assertEqual(len(second), 3)
+        self.assertEqual(t2.get("served"), "network")
+        self.assertEqual(self.cache_bytes(), before)
+        self.assertEqual(os.stat(d._CACHE_FILE).st_mtime_ns, before_mtime)
+
+    def test_T6_closed_market_and_key_isolation(self):
+        # 休市：过期真实内存 + 旧 Mock 文件，按定格快照返回真实内存，不刷新。
+        d._market_status = lambda: ("休市", False)
+        self.put_cache("sector_flow", mock_rows())
+        self.put_trusted_memory("sector_flow", real_rows(), age=3600)
+        with mock.patch.object(d, "_sector_provider_result", return_value=success()) as p:
+            out, trace = self.call()
+        self.assertEqual(p.call_count, 0)
+        self.assertEqual(len(out), 3)
+        self.assertTrue(trace.get("stale"))
+
+        # 不同 key：flow 过期刷新失败的冷却不能影响 valuation 的新鲜真实内存。
+        d._market_status = lambda: ("交易中", True)
+        self.put_cache("sector_valuation", mock_rows())
+        self.put_trusted_memory("sector_valuation", real_rows(), age=1)
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            flow_out, flow_trace = self.call("sector_flow", "flow")
+            val_out, val_trace = self.call("sector_valuation", "valuation")
+        self.assertEqual(len(flow_out), 3)
+        self.assertEqual(len(val_out), 3)
+        self.assertEqual(p.call_count, 1)       # 只有 flow 过期需要尝试
+        self.assertEqual(val_trace.get("served"), "memory")
+        self.assertFalse(val_trace.get("stale"))
+
+
 class ConcurrencyGuard(MockGuardTestBase):
     def _run_workers(self, n, key="sector_flow", mode="flow", release_after=0.35):
         barrier = threading.Barrier(n)
