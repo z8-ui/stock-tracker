@@ -97,9 +97,18 @@
         }
 
         if (degraded) {
-            var msg = (fetch === 'empty')
-                ? '本次未返回行业 PE，当前展示旧缓存'
-                : '本次刷新失败，当前展示旧行业 PE';
+            // S3-5B r4：回退文案必须区分三种"本次没拿到新值"的原因。
+            // failed        本次确实请求了上游且失败
+            // empty         本次确实请求了上游，上游正常响应但没有数据
+            // not_attempted 本次没有主动请求上游（同股并发时在等别人构建）
+            var msg;
+            if (fetch === 'failed') {
+                msg = '本次刷新失败，当前展示旧行业 PE';
+            } else if (fetch === 'empty') {
+                msg = '本次未返回行业 PE，当前展示旧缓存';
+            } else {
+                msg = '本次未单独请求上游，当前展示已有旧行业 PE';
+            }
             return {
                 kind: 'degraded', tone: 'warn', badge: '旧数据',
                 message: msg + (step ? '（' + step + '）' : ''),

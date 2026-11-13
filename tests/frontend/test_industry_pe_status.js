@@ -61,6 +61,23 @@ const fb2 = st.view({fetch_status: 'empty', served_from: 'file_fallback', failed
 check('empty fallback message', fb2.message, '本次未返回行业 PE，当前展示旧缓存（上游未返回行业 PE 数据（第 3 步））');
 checkTrue('empty 与 failed 文案不同', fb2.message !== fb1.message);
 
+// 4b. 同股并发里"等别人构建"的请求（not_attempted）→ 旧缓存
+//     它一次都没请求上游，既不能说"刷新失败"，也不能说"未返回"
+const fb3 = st.view({fetch_status: 'not_attempted', served_from: 'file_fallback', fetched_at: 1762800000});
+check('not_attempted fallback kind', fb3.kind, 'degraded');
+check('not_attempted fallback message', fb3.message, '本次未单独请求上游，当前展示已有旧行业 PE');
+checkTrue('not_attempted 不冒充刷新失败', fb3.message.indexOf('刷新失败') < 0);
+checkTrue('not_attempted 不冒充未返回', fb3.message.indexOf('未返回') < 0);
+check('not_attempted fallback 保留原始时间', fb3.fetchedAt, 1762800000);
+
+// 4c. not_attempted + memory_fallback：生产代码当前无法触发该组合，
+//     这里只做纯函数兼容防御——将来若出现，也不能退回"本次刷新失败"
+const fb4 = st.view({fetch_status: 'not_attempted', served_from: 'memory_fallback'});
+check('not_attempted memory_fallback kind', fb4.kind, 'degraded');
+check('not_attempted memory_fallback message', fb4.message, '本次未单独请求上游，当前展示已有旧行业 PE');
+checkTrue('三路回退文案两两不同',
+          fb1.message !== fb2.message && fb2.message !== fb3.message && fb1.message !== fb3.message);
+
 // 5. 三个步骤的失败文案
 check('step1 text', st.view({fetch_status: 'failed', served_from: 'none', failed_step: 1}).message, '行业 PE 不可用 · 行业分类查询失败（第 1 步）');
 check('step2 text', st.view({fetch_status: 'failed', served_from: 'none', failed_step: 2}).message, '行业 PE 不可用 · 行业板块匹配失败（第 2 步）');

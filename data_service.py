@@ -1979,6 +1979,36 @@ def _industry_pe_step_reason(fetch_status, step):
     return ""
 
 
+#: 回退到旧缓存时的原因文案（S3-5B r4）：三种"本次没拿到新值"的原因不可混称。
+#:   failed        本次确实请求了上游，且请求/解析失败
+#:   empty         本次确实请求了上游，上游正常响应但没有数据
+#:   not_attempted 本次没有主动请求上游（同股并发等待共享构建、纯缓存命中）
+#: not_attempted 说"刷新失败"是诬告，说"未返回"会被误读成"已经请求过"。
+_IP_FALLBACK_REASON = {
+    "failed": "本次刷新失败，当前展示旧行业 PE",
+    "empty": "本次未返回行业 PE，当前展示旧缓存",
+    "not_attempted": "本次未单独请求上游，当前展示已有旧行业 PE",
+}
+_IP_FALLBACK_REASON_DEFAULT = "本次未取得新的行业 PE，当前展示已有旧行业 PE"
+
+#: ④ 无值时的旧业务 source_label（S3-5B r4）：随本次真实 fetch_status 走，
+#: 正常空返回不能写成"接口失败"。字段名、类型、存在性、对象结构均不变。
+_IP_UNAVAILABLE_LABEL = {
+    "failed": "行业 PE 不可用（东财接口失败，且该股票不在静态表内）",
+    "empty": "行业 PE 不可用（东财接口未返回该股票行业数据，且该股票不在静态表内）",
+    "not_attempted": "行业 PE 不可用（本次未单独请求东财接口，且该股票不在静态表内）",
+}
+_IP_UNAVAILABLE_LABEL_DEFAULT = "行业 PE 不可用（本次未取得可用行业数据，且该股票不在静态表内）"
+
+
+def _industry_pe_fallback_reason(fetch_status, step_text=""):
+    """回退文案按 failed / empty / not_attempted 三路分支，并附带步骤定位。"""
+    reason = _IP_FALLBACK_REASON.get(fetch_status, _IP_FALLBACK_REASON_DEFAULT)
+    if step_text:
+        reason += f"（{step_text}）"
+    return reason
+
+
 def _industry_pe_fetch_status(records):
     """从"本线程"的 Provider 记录里取最近一次上游状态。
 
@@ -2156,7 +2186,10 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
             result["_asof"] = mem_entry.get("time")
             result["_asof_known"] = result["_asof"] is not None
             result["_stale"] = True
-            result["_stale_reason"] = "本次刷新失败，展示的是上次成功的行业 PE"
+            result["_stale_reason"] = (
+                "本次未返回行业 PE，展示的是上次成功的行业 PE"
+                if status_probe == "empty"
+                else "本次刷新失败，展示的是上次成功的行业 PE")
             served = "memory_fallback"
 
     # ③ 组装请求级状态
@@ -2203,16 +2236,10 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
             reason = "本次取得东方财富行业 PE"
         elif served == "memory_fallback":
             served_from, freshness = "memory_fallback", "stale"
-            reason = ("本次刷新失败，当前展示旧行业 PE"
-                      if fetch_status == "failed" else "本次未返回行业 PE，当前展示旧缓存")
-            if step_text:
-                reason += f"（{step_text}）"
+            reason = _industry_pe_fallback_reason(fetch_status, step_text)
         elif served == "file_fallback":
             served_from, freshness = "file_fallback", "stale"
-            reason = ("本次刷新失败，当前展示旧行业 PE"
-                      if fetch_status == "failed" else "本次未返回行业 PE，当前展示旧缓存")
-            if step_text:
-                reason += f"（{step_text}）"
+            reason = _industry_pe_fallback_reason(fetch_status, step_text)
         elif served in ("memory", "stale"):
             served_from = "memory"
             freshness = "stale" if stale else "fresh"
@@ -2251,7 +2278,8 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
     payload = {"pe": None,
                "industry": "未知",
                "source": "unavailable",
-               "source_label": "行业 PE 不可用（东财接口失败，且该股票不在静态表内）",
+               "source_label": _IP_UNAVAILABLE_LABEL.get(
+                   fetch_status, _IP_UNAVAILABLE_LABEL_DEFAULT),
                "is_static": False,
                "asof": None,
                "reason": "没有真实行业 PE，不用默认倍数顶替"}

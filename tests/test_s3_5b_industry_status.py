@@ -952,3 +952,227 @@ class TestE_ReasonMatrix(Base):
     def test_e06_empty_does_not_show_http_status(self):
         _, tr = self._run("empty", 1, "static_map")
         self.assertIsNone(tr["http_status"], "empty 是正常响应，不能挂 HTTP 错误码")
+
+
+# ================ F. 同股并发等待者 not_attempted 不得被写成"本次刷新失败"（r4）
+class _TwoThreadHarness:
+    """Event 门控的双线程夹具：A 抢到 single-flight 构建，B 等同一份共享构建。
+
+    A 停在 Provider 第一步，直到主线程确认 B 已进入 _inflight_acquire 等待；
+    之后放行 A。全程不用 sleep 猜时序。
+    """
+
+    def _two_threads(self, code, step1=None, step3=None, file_entry=None):
+        # 必须从"无内存缓存"开始，否则会命中 memory/SWR 路径，压根进不了 single-flight
+        self.clear_mem()
+        calls = {}
+        lock = threading.Lock()
+        real_call = ds._providers.call
+
+        def counting_call(name, *a, **kw):
+            with lock:
+                tid = threading.get_ident()
+                calls[tid] = calls.get(tid, 0) + 1
+            return real_call(name, *a, **kw)
+
+        # 观测"有人正等同一个 key"：只有等待者才会拿到 (None, other)
+        waiter = threading.Event()
+        real_acquire = ds._inflight_acquire
+
+        def spy_acquire(cache_key):
+            evt, other = real_acquire(cache_key)
+            if evt is None:
+                waiter.set()
+            return evt, other
+
+        a_inside = threading.Event()
+        release = threading.Event()
+        out = {}
+
+        def fake_get(url, params=None, **kw):
+            if "stock/get" in url:
+                a_inside.set()
+                release.wait(5)      # A 停在第一步，等主线程确认 B 已在等
+                return step1 if step1 is not None else _Resp(payload_step1())
+            if "suggest/get" in url:
+                return _Resp(payload_step2())
+            return step3 if step3 is not None else _Resp(payload_step3())
+
+        def worker(tag):
+            tr = {}
+            holder = {"trace": tr, "tid": threading.get_ident()}
+            out[tag] = holder
+            holder["payload"] = ds.get_industry_pe(code, trace=tr)
+
+        if file_entry is not None:
+            self.set_file(file_entry, code=code)
+
+        with mock.patch.object(ds._providers, "call", side_effect=counting_call), \
+                mock.patch.object(ds, "_inflight_acquire", side_effect=spy_acquire), \
+                mock.patch.object(pe_mod.requests, "get", side_effect=fake_get):
+            ta = threading.Thread(target=worker, args=("A",), daemon=True)
+            ta.start()
+            self.assertTrue(a_inside.wait(5), "A 未进入 Provider")
+            tb = threading.Thread(target=worker, args=("B",), daemon=True)
+            tb.start()
+            self.assertTrue(waiter.wait(5), "B 未进入共享构建等待")
+            release.set()
+            ta.join(5)
+            tb.join(5)
+        self.assertFalse(ta.is_alive(), "A 线程未结束")
+        self.assertFalse(tb.is_alive(), "B 线程未结束")
+        for tag in ("A", "B"):
+            out[tag]["calls"] = calls.get(out[tag]["tid"], 0)
+        return out["A"], out["B"]
+
+
+class TestF_NotAttemptedFallback(_TwoThreadHarness, Base):
+    """A 真的打了上游并失败；B 一次都没打 —— 两者文案不得混用。"""
+
+    def test_f01_waiter_not_attempted_file_fallback(self):
+        ts = time.time() - 300
+        a, b = self._two_threads("600519", step3=_Resp({}, status=500),
+                                 file_entry={"__data": _good(), "fetched_at": ts})
+
+        # A：真的打了上游并失败 → 可以说"本次刷新失败"
+        self.assertGreaterEqual(a["calls"], 1, "A 必须真的调用 Provider")
+        self.assertEqual(a["trace"]["fetch_status"], "failed")
+        self.assertEqual(a["trace"]["served_from"], "file_fallback")
+        self.assertIn("本次刷新失败", a["trace"]["reason"])
+
+        # B：一次 Provider 都没打 → not_attempted，不能说"刷新失败"或"未返回"
+        self.assertEqual(b["calls"], 0, "等待者不得额外请求上游")
+        tr = b["trace"]
+        self.assertEqual(tr["fetch_status"], "not_attempted")
+        self.assertEqual(tr["served_from"], "file_fallback")
+        self.assertEqual(tr["freshness"], "stale")
+        self.assertEqual(tr["reason"], "本次未单独请求上游，当前展示已有旧行业 PE")
+        self.assertNotIn("本次刷新失败", tr["reason"], "等待者没有被授权说'刷新失败'")
+        self.assertNotIn("本次未返回", tr["reason"], "等待者没有请求过上游，不能说'未返回'")
+        self.assertNotIn("失败", tr["reason"])
+        self.assertIsNone(tr["failed_step"])
+        self.assertIsNone(tr["http_status"])
+        self.assertFalse(tr["cache_rejected"], "B 本次没有拒绝过缓存")
+        self.assertAlmostEqual(tr["fetched_at"], ts, delta=0.01, msg="必须保留旧缓存原始抓取时间")
+        self.assertEqual(b["payload"]["pe"], 22.74)
+        self.assertIsNot(a["trace"], b["trace"])
+        json.dumps(tr, allow_nan=False)
+
+    def test_f02_waiter_not_attempted_memory_fallback_is_absent(self):
+        """not_attempted + memory_fallback 目前无法由生产路径触发，这里只锁定不变量：
+
+        一旦将来出现该组合，文案也不能退回"本次刷新失败"（前端纯函数另有断言）。
+        """
+        # 有合法内存缓存时命中 memory（not_attempted + memory），不是 fallback
+        ts = time.time() - 60
+        self.set_memory({"data": _good(), "time": ts})
+        tr = {}
+        p, calls = self.provider()
+        with p:
+            ds.get_industry_pe("600519", trace=tr)
+        self.assertEqual(tr["fetch_status"], "not_attempted")
+        self.assertEqual(tr["served_from"], "memory")
+        self.assertEqual(calls, [])
+        self.assertNotIn("失败", tr["reason"])
+
+    def test_f03_empty_waiter_is_not_attempted_too(self):
+        """A 上游正常但空（empty），B 等待者一样是 not_attempted，两者文案不得互换。"""
+        ts = time.time() - 400
+        empty3 = _Resp({"rc": 0, "data": {"total": 0, "diff": []}})
+        a, b = self._two_threads("600519", step3=empty3,
+                                 file_entry={"__data": _good(), "fetched_at": ts})
+        self.assertEqual(a["trace"]["fetch_status"], "empty")
+        self.assertIn("本次未返回行业 PE", a["trace"]["reason"])
+        self.assertNotIn("刷新失败", a["trace"]["reason"])
+
+        self.assertEqual(b["calls"], 0)
+        self.assertEqual(b["trace"]["fetch_status"], "not_attempted")
+        self.assertEqual(b["trace"]["reason"], "本次未单独请求上游，当前展示已有旧行业 PE")
+        self.assertNotIn("本次未返回", b["trace"]["reason"])
+        self.assertNotIn("刷新失败", b["trace"]["reason"])
+
+    def test_f04_three_way_reason_matrix(self):
+        """failed / empty / not_attempted 三种回退文案两两不同（生产函数实测）。"""
+        ts = time.time() - 500
+        self.clear_mem()
+        self.file_cache.clear()
+        self.set_memory({"data": _good(), "time": ts})
+        tr = {}
+        p, _ = self.provider(step3=_Resp({}, status=500))
+        with p:
+            ds.get_industry_pe("600519", refresh=True, trace=tr)
+        failed_text = tr["reason"]
+
+        self.clear_mem()
+        self.set_memory({"data": _good(), "time": ts})
+        tr = {}
+        p, _ = self.provider(step3=_Resp({"rc": 0, "data": {"total": 0, "diff": []}}))
+        with p:
+            ds.get_industry_pe("600519", refresh=True, trace=tr)
+        empty_text = tr["reason"]
+
+        _, b = self._two_threads("600519", step3=_Resp({}, status=500),
+                                 file_entry={"__data": _good(), "fetched_at": ts})
+        not_attempted_text = b["trace"]["reason"]
+
+        self.assertIn("本次刷新失败", failed_text)
+        self.assertIn("本次未返回行业 PE", empty_text)
+        self.assertIn("本次未单独请求上游", not_attempted_text)
+        self.assertEqual(len({failed_text, empty_text, not_attempted_text}), 3)
+
+
+# ==================== G. 无值时的旧业务 source_label 必须与真实状态一致（r4）
+class TestG_UnavailableSourceLabel(_TwoThreadHarness, Base):
+    """source_label 字段名/类型/存在性/对象结构不变，只修与真实状态冲突的文案。"""
+
+    PAYLOAD_KEYS = {"pe", "industry", "source", "source_label", "is_static",
+                    "asof", "reason"}
+
+    def _single(self, code, step1=None, step3=None):
+        tr = {}
+        p, _ = self.provider(step1=step1, step3=step3)
+        with p:
+            out = ds.get_industry_pe(code, trace=tr)
+        return out, tr
+
+    def _assert_shape(self, out):
+        self.assertEqual(set(out), self.PAYLOAD_KEYS)
+        self.assertEqual(out["source"], "unavailable")
+        self.assertIsNone(out["pe"])
+        self.assertFalse(out["is_static"])
+        self.assertIsInstance(out["source_label"], str)
+        self.assertTrue(out["source_label"])
+
+    def test_g01_empty_none_label_is_not_failure(self):
+        out, tr = self._single("600000", step1=_Resp(payload_step1(present=False)))
+        self._assert_shape(out)
+        self.assertEqual(tr["fetch_status"], "empty")
+        self.assertEqual(tr["served_from"], "none")
+        self.assertNotIn("失败", out["source_label"],
+                         f"正常空返回被写成故障：{out['source_label']}")
+        self.assertIn("未返回", out["source_label"])
+
+    def test_g02_failed_none_label_still_says_failed(self):
+        out, tr = self._single("600000", step1=_Resp({}, status=500))
+        self._assert_shape(out)
+        self.assertEqual(tr["fetch_status"], "failed")
+        self.assertIn("失败", out["source_label"])
+
+    def test_g03_not_attempted_none_label_says_not_requested(self):
+        a, b = self._two_threads("600000", step3=_Resp({}, status=500))
+        self.assertEqual(a["trace"]["fetch_status"], "failed")
+        self.assertEqual(b["calls"], 0)
+        self.assertEqual(b["trace"]["fetch_status"], "not_attempted")
+        self._assert_shape(b["payload"])
+        label = b["payload"]["source_label"]
+        self.assertNotIn("失败", label, f"等待者没有请求上游：{label}")
+        self.assertIn("未单独请求", label)
+
+    def test_g04_static_map_untouched(self):
+        """静态参考值不在本轮范围：数值、is_static、文案都不能变。"""
+        out, tr = self._single("600519", step3=_Resp({}, status=500))
+        self.assertEqual(out["pe"], 35)
+        self.assertTrue(out["is_static"])
+        self.assertEqual(out["source"], "static_map")
+        self.assertIn("内置静态行业 PE", out["source_label"])
+        self.assertEqual(tr["served_from"], "static_map")
