@@ -33,6 +33,11 @@ def failed():
                           error={"type": "ProviderNetworkError", "message": "down"})
 
 
+def empty():
+    return ProviderResult(data=None, source="eastmoney", status="empty",
+                          error={"type": "ProviderEmpty", "message": "no rows"})
+
+
 def success(rows=None):
     rows = real_rows() if rows is None else rows
     return ProviderResult(data=rows, source="eastmoney", status="success",
@@ -83,6 +88,16 @@ class MockGuardTestBase(unittest.TestCase):
     def put_trusted_memory(self, key, rows, age=0):
         # 模拟成功 Provider 写入的内存版本（含 verified/hash）
         d._IN_MEMORY_CACHE[key] = d._memory_entry(rows, time.time() - age)
+
+    def put_trusted_mock_cache(self, key="sector_flow"):
+        rows = mock_rows()
+        ts = self.put_cache(key, rows)
+        d._cache_update(key, rows, ts, meta={
+            "schema": d._META_SCHEMA, "data_hash": d._fingerprint(rows),
+            "fetched_at": ts, "is_mock": True, "completeness": "complete",
+            "rows": len(rows), "total": len(rows),
+        })
+        return rows
 
     def call(self, key="sector_flow", mode="flow"):
         trace = {}
@@ -212,6 +227,76 @@ class SingleRequestGuard(MockGuardTestBase):
         self.assertEqual(p.call_count, 1)
         self.assertEqual(swr.call_count, 0)    # 不走 SWR，避免后台与同步恢复同时打上游
 
+    def test_F1_rejected_trusted_mock_meta_has_no_rows(self):
+        self.put_trusted_mock_cache()
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()):
+            out, trace = self.call()
+        self.assertIsNone(out)
+        meta = d.data_meta("sector_flow", served_from=trace.get("served"),
+                           trace=trace, data=out)
+        self.assertIsNone(meta["rows"])
+        self.assertIsNone(meta["total"])
+        self.assertEqual(meta["completeness"], "unknown")
+        self.assertEqual(meta["freshness"], "unknown")
+        self.assertFalse(meta["is_mock"])
+        self.assertEqual(meta["fetch_status"], "failed")
+        self.assertIsNone(meta["fetched_at"])
+        self.assertEqual(meta["asof"], "unknown")
+
+    def test_F2_file_mock_provider_failed_leader_status(self):
+        self.put_cache("sector_flow", mock_rows())
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            out, trace = self.call()
+        self.assertIsNone(out)
+        self.assertEqual(p.call_count, 1)
+        self.assertTrue(trace.get("fetch_failed"))
+        self.assertFalse(trace.get("fetch_not_attempted"))
+        meta = d.data_meta("sector_flow", served_from=trace.get("served"),
+                           trace=trace, data=out)
+        self.assertEqual(meta["fetch_status"], "failed")
+
+    def test_F3_file_mock_provider_empty_leader_status(self):
+        self.put_cache("sector_flow", mock_rows())
+        with mock.patch.object(d, "_sector_provider_result", return_value=empty()) as p:
+            out, trace = self.call()
+        self.assertIsNone(out)
+        self.assertEqual(p.call_count, 1)
+        self.assertTrue(trace.get("fetch_empty"))
+        self.assertFalse(trace.get("fetch_not_attempted"))
+        meta = d.data_meta("sector_flow", served_from=trace.get("served"),
+                           trace=trace, data=out)
+        self.assertEqual(meta["fetch_status"], "empty")
+
+    def test_F8_cooldown_then_retry_does_not_share_status(self):
+        self.put_cache("sector_flow", mock_rows())
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            first, t1 = self.call()
+            second, t2 = self.call()
+            d._MOCK_REPAIR_LAST["sector_flow"] -= d._MOCK_REPAIR_COOLDOWN + 1
+            third, t3 = self.call()
+        self.assertIsNone(first)
+        self.assertIsNone(second)
+        self.assertIsNone(third)
+        self.assertEqual(p.call_count, 2)
+        self.assertTrue(t1.get("fetch_failed"))
+        self.assertTrue(t2.get("fetch_not_attempted"))
+        self.assertTrue(t3.get("fetch_failed"))
+        self.assertFalse(t3.get("fetch_not_attempted"))
+
+    def test_F5_success_then_memory_hit_is_not_attempted(self):
+        self.put_memory("sector_flow", mock_rows())
+        with mock.patch.object(d, "_sector_provider_result", return_value=success()) as p:
+            first, t1 = self.call()
+            second, t2 = self.call()
+        self.assertEqual(p.call_count, 1)
+        self.assertEqual(t1.get("served"), "network")
+        self.assertEqual(t2.get("served"), "memory")
+        m1 = d.data_meta("sector_flow", served_from=t1.get("served"), trace=t1, data=first)
+        m2 = d.data_meta("sector_flow", served_from=t2.get("served"), trace=t2, data=second)
+        self.assertEqual(m1["fetch_status"], "success")
+        self.assertEqual(m2["fetch_status"], "not_attempted")
+        self.assertFalse(m2["is_mock"])
+
     def test_successful_repair_write_failure_then_second_request_uses_real_memory(self):
         """P1 r2：磁盘 Mock + 恢复成功但落盘失败；第二次必须读真实内存，不碰文件。"""
         self.put_cache("sector_flow", mock_rows())
@@ -282,6 +367,23 @@ class SectorApiGuard(MockGuardTestBase):
         self.assertEqual(r.headers.get("X-Data-Served-From"), "none")
         self.assertEqual(p.call_count, 1)
 
+    def test_F7_rejected_trusted_mock_headers_no_complete_rows(self):
+        self.put_trusted_mock_cache("sector_valuation")
+        with mock.patch.object(d, "_sector_provider_result", return_value=failed()) as p:
+            r = self.client.get("/api/sector-valuation")
+        body = r.get_json()
+        self.assertEqual(p.call_count, 1)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(body["code"], 500)
+        self.assertNotIn("data", body)
+        self.assertEqual(r.headers.get("X-Data-Fetch-Status"), "failed")
+        self.assertEqual(r.headers.get("X-Data-Rows"), "unknown")
+        self.assertEqual(r.headers.get("X-Data-Total"), "unknown")
+        self.assertEqual(r.headers.get("X-Data-Completeness"), "unknown")
+        self.assertNotEqual(r.headers.get("X-Data-Freshness"), "fresh")
+        self.assertEqual(r.headers.get("X-Data-Fetched-At"), "unknown")
+        self.assertEqual(r.headers.get("X-Data-AsOf"), "unknown")
+
 
 class ExpiredVerifiedMemory(MockGuardTestBase):
     """r3：已验证真实内存也必须遵守 TTL；过期后受控刷新/合并，不返回旧 Mock。"""
@@ -335,6 +437,21 @@ class ExpiredVerifiedMemory(MockGuardTestBase):
         self.assertEqual(m2["freshness"], "stale")
         self.assertFalse(m1["is_mock"])
         self.assertFalse(m2["is_mock"])
+
+    def test_F4_expired_real_memory_provider_empty_marks_empty_stale(self):
+        self.put_cache("sector_flow", mock_rows())
+        self.put_trusted_memory("sector_flow", real_rows(), age=3600)
+        with mock.patch.object(d, "_sector_provider_result", return_value=empty()) as p:
+            out, trace = self.call()
+        self.assertEqual(p.call_count, 1)
+        self.assertEqual(len(out), 3)
+        self.assertTrue(trace.get("fetch_empty"))
+        self.assertTrue(trace.get("stale"))
+        meta = d.data_meta("sector_flow", served_from=trace.get("served"),
+                           trace=trace, data=out)
+        self.assertEqual(meta["fetch_status"], "empty")
+        self.assertEqual(meta["freshness"], "stale")
+        self.assertFalse(meta["is_mock"])
 
     def test_T4_expired_verified_memory_8_waiters_single_flight(self):
         self.put_cache("sector_flow", mock_rows())
@@ -458,6 +575,19 @@ class ConcurrencyGuard(MockGuardTestBase):
             for t in threads:
                 t.join(5)
             return p.call_count, results, errors
+
+    def test_F6_file_mock_8_concurrent_failed_statuses(self):
+        self.put_cache("sector_flow", mock_rows())
+        count, results, errors = self._run_workers(8)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 8)
+        self.assertEqual(count, 1)
+        statuses = [d.data_meta("sector_flow", served_from=t.get("served"),
+                                trace=t, data=None)["fetch_status"]
+                    for _, t in results]
+        self.assertEqual(statuses.count("failed"), 1)
+        self.assertEqual(statuses.count("not_attempted"), 7)
+        self.assertTrue(all(out is None for out, _ in results))
 
     def test_successful_repair_8_waiters_request_local_status(self):
         """P2 r2：成功恢复仍只 1 次 Provider；7 个 waiter 本次请求记 not_attempted。"""

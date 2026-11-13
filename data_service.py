@@ -219,7 +219,11 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
     record = _meta_record(cache_key)
     served = served_from or "none"
     trace = trace or {}
-    served_data = data if data is not None else persisted
+    # 只有调用方明确传 served_from="none" 才表示“本次确实没有数据”；
+    # 旧调用方不传 served_from 时仍沿用磁盘缓存元信息（兼容）。
+    explicit_none = served_from == "none"
+    served_data = (data if data is not None
+                   else (None if explicit_none else persisted))
     # r2：优先用"本次实际返回的那份数据"的版本（trace["version"]），而不是磁盘条目的时间。
     # 两次读取之间别的请求可能已经更新了缓存：磁盘是 B，本次返回的是 A，
     # 拿 B 的元数据描述 A 就是跨请求错配（GPT 复现）。没有 version 的调用方才退回磁盘时间。
@@ -251,6 +255,10 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
 
     if served_data is None:
         out["rows"] = None
+        # r4：明确“本次无数据”时，不能继续沿用被拒绝磁盘版本的抓取时间。
+        if explicit_none:
+            out["fetched_at"] = None
+            out["fetched_at_iso"] = None
         out["meta_status"] = "orphan" if record else "missing"
         if trace.get("fetch_failed"):
             out["fetch_status"] = "failed"      # 本次确实打了上游、并且失败了
@@ -288,6 +296,8 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
             out["fetch_status"] = "failed"
         if trace.get("fetch_failed") and served_data is not None:
             out["fetch_status"] = "failed"
+        elif trace.get("fetch_empty") and served_data is not None:
+            out["fetch_status"] = "empty"
         elif trace.get("fetch_not_attempted") and served_data is not None:
             out["fetch_status"] = "not_attempted"
         if trace.get("stale") and served_data is not None:
@@ -322,6 +332,8 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
         out["fetch_status"] = "failed"      # 本次抓取失败后才退回的旧数据
     if trace.get("fetch_failed") and served_data is not None:
         out["fetch_status"] = "failed"
+    elif trace.get("fetch_empty") and served_data is not None:
+        out["fetch_status"] = "empty"
     elif trace.get("fetch_not_attempted") and served_data is not None:
         # 等待 leader 恢复/读已验证内存：数据本身可能来自成功抓取，
         # 但“本次请求是否调用 Provider”必须按请求维度如实记为 not_attempted。
@@ -1142,7 +1154,8 @@ def _sector_file_meta_mock(cache_key):
     return False
 
 
-def _serve_verified_memory(cache_key, trace=None, stale=False, attempted_failed=False):
+def _serve_verified_memory(cache_key, trace=None, stale=False, attempted_failed=False,
+                           attempted_empty=False):
     """文件仍旧 Mock、但内存已有可验证真实数据时，按内存返回，不再打上游。"""
     mem = _IN_MEMORY_CACHE[cache_key]
     value = mem["data"]
@@ -1162,6 +1175,8 @@ def _serve_verified_memory(cache_key, trace=None, stale=False, attempted_failed=
         trace["verified_memory"] = True
         if attempted_failed:
             trace["fetch_failed"] = True       # 本请求确实尝试过上游且失败
+        elif attempted_empty:
+            trace["fetch_empty"] = True        # 上游正常返回空，不是网络失败
         else:
             trace["fetch_not_attempted"] = True  # 本次请求没有调用 Provider
         if stale:
@@ -1208,14 +1223,23 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
 
     def _finish(out):
         """Provider 内部把异常转成 failed 状态，不会往上抛 ——
-        所以"这次到底成没成"要从 ProviderResult 回填到 trace，供 Headers 使用。"""
-        if out is None and trace is not None:
+        所以"这次到底成没成"要从 ProviderResult 回填到 trace，供 Headers 使用。
+
+        r4：即使 out 是旧文件 Mock（非 None），也必须记录本次真实的 failed/empty；
+        否则 _reject_mock 会把 leader 误标成 not_attempted。
+        """
+        if trace is not None:
             res = captured.get("res")
             if res is not None:
                 if res.status == "failed":
                     trace["fetch_failed"] = True
                 elif res.status == "empty":
                     trace["fetch_empty"] = True
+            # 本请求只读内存/文件，没有独立调用 Provider。
+            if (out is not None and not trace.get("fetch_failed")
+                    and not trace.get("fetch_empty")
+                    and trace.get("served") in ("memory", "stale", "file")):
+                trace["fetch_not_attempted"] = True
         return out
 
     def _force_refresh():
@@ -1227,7 +1251,10 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
         if trace is not None:
             trace["mock_rejected"] = True
             trace["served"] = "none"
-            trace["fetch_not_attempted"] = True
+            # 只有确实没有调用上游时才记 not_attempted；leader 的 failed/empty 已由
+            # _finish 记录，不能被“拒绝 Mock”覆盖。
+            if not trace.get("fetch_failed") and not trace.get("fetch_empty"):
+                trace["fetch_not_attempted"] = True
         return None
 
     def _repair_mock(allow_stale_fallback=False):
@@ -1275,6 +1302,9 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
             if out is not None:
                 return out
             if allow_stale_fallback and _memory_verified_real(cache_key):
+                if trace is not None and trace.get("fetch_empty"):
+                    return _serve_verified_memory(cache_key, trace, stale=True,
+                                                  attempted_empty=True)
                 return _serve_verified_memory(cache_key, trace, stale=True,
                                                attempted_failed=True)
             return _reject_mock()
