@@ -11,7 +11,7 @@ import re
 from data_service import (
     get_market_flow, get_sector_flow,
     get_stock_money_flow, get_stock_valuation, search_stock,
-    get_stock_quote, get_index_history, get_sector_valuation,
+    get_stock_quote, get_index_history_result, get_sector_valuation,
     get_stock_real_money_flow,
     estimate_intrinsic_value, INDUSTRY_PE_MAP, get_industry_pe,
     cache_meta, data_meta,
@@ -407,14 +407,43 @@ def api_ai_analysis():
     return jsonify({"code": 200, "data": result})
 
 
+def _index_error_msg(res, code):
+    """把 Provider 状态转成受控中文；不泄漏 URL/cause/内部字段。"""
+    err = res.error or {}
+    if err.get("field") == "code":
+        return f"不支持的指数代码（{str(code)[:20]}）"
+    if res.status == "empty":
+        for note in (res.notes or []):
+            text = str(note)
+            if text.startswith("insufficient_bars:"):
+                n = text.split(":", 1)[1]
+                return f"暂无足够指数K线数据（仅 {n} 根，至少 5 根）"
+        return "暂无指数K线数据（上游返回空）"
+    etype = err.get("type") or ""
+    if etype == "ProviderTimeout":
+        return "指数K线获取失败（上游超时）"
+    if etype == "ProviderNetworkError":
+        return "指数K线获取失败（网络不可用）"
+    if err.get("http_status"):
+        return f"指数K线获取失败（上游 HTTP {err['http_status']}）"
+    if etype == "ProviderFormatError":
+        return "指数K线获取失败（上游数据格式异常）"
+    return "指数K线获取失败"
+
+
 @bp.route("/api/index-analysis")
 def api_index_analysis():
     """指数技术分析（EMA20偏离度、斐波那契）"""
     code = request.args.get("code", "000688")
     name = request.args.get("name", "科创50")
-    klines = get_index_history(code, 40)
-    if not klines:
-        return jsonify({"code": 500, "msg": "获取指数数据失败"})
+    res = get_index_history_result(code, 40)
+    if not res.ok():
+        return jsonify({
+            "code": 500,
+            "msg": _index_error_msg(res, code),
+            "fetch_status": res.dimensions()["fetch_status"],
+        })
+    klines = res.data
     
     closes = [k["close"] for k in klines]
     highs = [k["high"] for k in klines]
@@ -435,7 +464,8 @@ def api_index_analysis():
     recent_high = max(highs[-10:])
     recent_low = min(lows[-10:])
     fib = calc_fibonacci_levels(recent_high, recent_low, price=closes[-1] if closes else None)
-    
+
+    data_asof = res.asof if re.fullmatch(r"\d{4}-\d{2}-\d{2}", res.asof or "") else None
     return jsonify({
         "code": 200,
         "data": {
@@ -447,6 +477,7 @@ def api_index_analysis():
             "fibonacci": fib,
             "is_mock": bool(any(k.get("is_mock") for k in klines)),
             "asof": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "data_asof": data_asof,
             "source": "tencent"
         }
     })

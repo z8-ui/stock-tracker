@@ -833,11 +833,22 @@ window.loadSectorValuation = loadSectorValuation;
 var currentIndexCode = '000688';
 var currentIndexName = '科创50';
 
+var indexAnalysisSeq = 0;
+
 function loadIndexAnalysis(code, name) {
     code = code || currentIndexCode;
     name = name || currentIndexName;
     currentIndexCode = code;
     currentIndexName = name;
+    var seq = ++indexAnalysisSeq;
+
+    // 防止旧请求覆盖新指数：切换时主动取消上一次 fetch
+    if (typeof AbortController !== 'undefined') {
+        if (window.__indexAnalysisAbort) {
+            try { window.__indexAnalysisAbort.abort(); } catch (e) {}
+        }
+        window.__indexAnalysisAbort = new AbortController();
+    }
 
     // 更新标题
     var emaTitle = document.getElementById('index-ema-title');
@@ -853,14 +864,22 @@ function loadIndexAnalysis(code, name) {
 
     document.getElementById('tech-analysis-summary').innerHTML = '<p class="loading-hint">加载中...</p>';
 
-    fetch('/api/index-analysis?code=' + code + '&name=' + name)
+    fetch('/api/index-analysis?code=' + code + '&name=' + name,
+          (window.__indexAnalysisAbort ? { signal: window.__indexAnalysisAbort.signal } : {}))
         .then(function(r) { return r.json(); })
         .then(function(res) {
+            if (seq !== indexAnalysisSeq || code !== currentIndexCode) return;
             if (res.code !== 200) {
-                document.getElementById('tech-analysis-summary').innerHTML = '<p style="color:#ef5350;">数据获取失败</p>';
+                var box = document.getElementById('tech-analysis-summary');
+                box.textContent = '';
+                var p = document.createElement('p');
+                p.style.color = '#ef5350';
+                p.textContent = res.msg || '数据获取失败';
+                box.appendChild(p);
                 return;
             }
             var d = res.data;
+            if (seq !== indexAnalysisSeq || code !== currentIndexCode) return;
             renderEMADeviation('chart-ema-deviation', d);
 
             var klines = [];
@@ -887,6 +906,8 @@ function loadIndexAnalysis(code, name) {
             var mockBadge = d.is_mock
                 ? '<p style="color:#ef5350;font-weight:bold;font-size:12px;">⚠ 模拟数据：历史K线接口未返回，以下指标由随机数据生成，不可用于决策</p>'
                 : '';
+            var dataAsOf = /^\d{4}-\d{2}-\d{2}$/.test(String(d.data_asof || ''))
+                ? d.data_asof : '未知';
             document.getElementById('tech-analysis-summary').innerHTML = mockBadge +
                 '<div class="row"><div class="col"><p><b>EMA20偏离度：</b><span style="color:'+devColor+'">' + lastDev + '%</span> — ' +
                 (lastDev > 3 ? '显著偏离，注意回调风险' : (lastDev > 1 ? '小幅偏离，趋势偏强' : (lastDev < -3 ? '显著偏离，存在反弹机会' : '在均线附近，趋势平稳'))) +
@@ -898,7 +919,17 @@ function loadIndexAnalysis(code, name) {
                     return '<p style="margin-left:16px;' + (isNear ? 'color:#ffb74d;font-weight:bold;' : '') + '">Fib ' + k + ': <b>' + l + '</b>' + (isNear ? ' ← 当前附近' : '') + '</p>';
                 }).join('') +
                 '</div></div>' +
-                '<p style="color:#8892b0;font-size:12px;margin-top:8px;">* 数据截至 ' + (d.asof || '-') + '（来源：' + (d.source || '腾讯') + '），基于最近20个交易日，盘中预估仅供参考</p>';
+                '<p style="color:#8892b0;font-size:12px;margin-top:8px;">* 数据截至 ' + dataAsOf + '（请求时间 ' + (d.asof || '-') + '，来源：' + (d.source || '腾讯') + '），基于最近20个交易日，盘中预估仅供参考</p>';
+        })
+        .catch(function(err) {
+            if (err && err.name === 'AbortError') return;
+            if (seq !== indexAnalysisSeq || code !== currentIndexCode) return;
+            var box = document.getElementById('tech-analysis-summary');
+            box.textContent = '';
+            var p = document.createElement('p');
+            p.style.color = '#ef5350';
+            p.textContent = '数据获取失败（网络错误）';
+            box.appendChild(p);
         });
 }
 
