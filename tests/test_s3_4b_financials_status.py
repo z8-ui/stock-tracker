@@ -75,6 +75,9 @@ class StatusTestBase(unittest.TestCase):
         d._IN_MEMORY_CACHE.clear()
         d._LAST_SUCCESS.clear()
         d._FIN_LAST_DIAG.clear()
+        # S3-7A：惰性迁移节流是模块级状态，用例之间必须复位，否则同一 key
+        # 的“首次访问触发迁移 / 冷却期内不触发”会改变本用例走的读路径。
+        d._LEGACY_MIGRATION_AT.clear()
         self.calls = []
 
     def tearDown(self):
@@ -82,6 +85,7 @@ class StatusTestBase(unittest.TestCase):
         d._IN_MEMORY_CACHE.clear()
         d._LAST_SUCCESS.clear()
         d._FIN_LAST_DIAG.clear()
+        d._LEGACY_MIGRATION_AT.clear()
         if os.path.exists(self.tmp.name):
             os.remove(self.tmp.name)
 
