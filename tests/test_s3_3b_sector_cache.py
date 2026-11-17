@@ -31,6 +31,20 @@ import requests as real_requests          # noqa: E402
 from flask import Flask                   # noqa: E402
 
 import data_service as d                  # noqa: E402
+try:                                      # 测试进程禁止真实网络（见 offline_guard.py）
+    import offline_guard                  # noqa: E402
+except ImportError:                       # `python -m unittest tests.x`
+    from tests import offline_guard       # noqa: E402
+
+
+def setUpModule():                        # 本模块内禁止真实网络（SWR 孤儿子线程）
+    offline_guard.install()
+
+
+def tearDownModule():
+    offline_guard.stop()
+
+
 import routes                             # noqa: E402
 
 
@@ -113,6 +127,7 @@ class SectorCacheTestBase(unittest.TestCase):
         self.client = self.app.test_client()
 
     def tearDown(self):
+        d.wait_background(2.0)      # 先等 SWR 收尾，避免孤儿线程写下一个用例的缓存
         d._CACHE_FILE = self._cache
         d._market_status = self._status
         d._IN_MEMORY_CACHE.clear()

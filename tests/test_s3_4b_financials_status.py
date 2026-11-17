@@ -23,6 +23,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import data_service as d                                              # noqa: E402
+try:                                                                   # 测试进程禁止真实网络
+    import offline_guard                                              # noqa: E402
+except ImportError:                                                   # `-m unittest tests.x`
+    from tests import offline_guard                                   # noqa: E402
+
+
+def setUpModule():                                                     # 本模块内禁止真实网络
+    offline_guard.install()
+
+
+def tearDownModule():
+    offline_guard.stop()
 from services.data.base import ProviderResult                         # noqa: E402
 from services.data.providers.eastmoney_f10 import (                    # noqa: E402
     EastMoneyF10Provider, PROVIDER_NAME,
@@ -81,6 +93,7 @@ class StatusTestBase(unittest.TestCase):
         self.calls = []
 
     def tearDown(self):
+        d.wait_background(2.0)      # 先等 SWR 收尾，避免孤儿线程写下一个用例的缓存
         d._CACHE_FILE = self._orig_file
         d._IN_MEMORY_CACHE.clear()
         d._LAST_SUCCESS.clear()
