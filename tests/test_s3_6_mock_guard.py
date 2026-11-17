@@ -648,7 +648,9 @@ class ConcurrencyGuard(MockGuardTestBase):
         self.assertEqual(errors, [])
         self.assertEqual(len(results), 8)
         self.assertEqual(count, 1, "8 并发同 key 只允许 1 次同步上游")
-        self.assertTrue(all(out is None for out, _ in results))
+        self.assertTrue(all(out is None for out, _ in results),
+                        "Mock 降级时不应有请求拿到数据: %r" % (
+                            [(out is not None, trace) for out, trace in results],))
         leader = [t for _, t in results if t.get("fetch_failed")]
         waiters = [t for _, t in results if not t.get("fetch_failed")]
         self.assertEqual(len(leader), 1)
