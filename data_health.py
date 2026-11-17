@@ -350,6 +350,15 @@ def snapshot():
             _dur(time.time() - oldest) if oldest else "无"),
         ok=bool(real_entries)))
 
+    try:
+        cache_state = data_service.cache_readonly_state()
+    except Exception:
+        cache_state = {"enabled": False, "reason": "", "detail": "", "backup": ""}
+    try:
+        cache_writes = data_service.cache_write_stats()
+    except Exception:
+        cache_writes = {}
+
     bad = sum(1 for r in rows if not r["ok"])
     session, is_trading = _session()
     return {
@@ -359,6 +368,13 @@ def snapshot():
             "is_trading": is_trading,
             "last_trading_day": _fmt_date8(_last_trading_day()),
             "closed": (not is_trading) and bool(session),
+        },
+        "cache": {
+            "readonly": bool(cache_state.get("enabled")),
+            "readonly_reason": cache_state.get("reason") or "",
+            "readonly_detail": cache_state.get("detail") or "",
+            "corrupt_backup": cache_state.get("backup") or "",
+            "writes": cache_writes,
         },
         "rows": rows,
         "summary": {"total": len(rows), "abnormal": bad,

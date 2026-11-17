@@ -218,7 +218,8 @@ class TestStockFlowRoute(RouteTestBase):
 
     def test_network_failure_returns_valid_cache(self):
         ts = time.time() - 60
-        self.seed_cache("stockflow_hist_600519", flow_cache(), ts)
+        # S3-7A：资金流按天数 scoped（默认 20 天）；旧未 scoped 键不再被 5/20 请求读取
+        self.seed_cache("stockflow_hist_600519_d20", flow_cache(), ts)
 
         with self.use_http(lambda url, **kw: (_ for _ in ()).throw(real_requests.Timeout("t"))):
             r, body = self.get_json("/api/stock-flow?code=600519")
@@ -226,7 +227,7 @@ class TestStockFlowRoute(RouteTestBase):
         self.assertEqual(body["code"], 200)
         self.assertEqual(len(body["data"]["dates"]), 20)
         with open(d._CACHE_FILE, encoding="utf-8") as f:
-            entry = json.load(f)["stockflow_hist_600519"]
+            entry = json.load(f)["stockflow_hist_600519_d20"]
         self.assertEqual(entry["fetched_at"], ts, "失败请求改写了旧缓存的时间戳")
 
     def test_no_cache_and_failure_is_unavailable(self):
@@ -356,8 +357,8 @@ class TestCacheIsolation(RouteTestBase):
         self.assertIsNotNone(good)
         with open(d._CACHE_FILE, encoding="utf-8") as f:
             cache = json.load(f)
-        self.assertNotIn("stockflow_hist_600519", cache)
-        self.assertEqual(len(cache["stockflow_hist_000001"]["__data"]["dates"]), 10)
+        self.assertNotIn("stockflow_hist_600519_d20", cache)
+        self.assertEqual(len(cache["stockflow_hist_000001_d20"]["__data"]["dates"]), 10)
 
     def test_stale_flag_only_on_stale_data(self):
         d._cache_update("k", {"v": 1}, time.time())

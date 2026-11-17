@@ -356,6 +356,12 @@ class TestMetaIntegrity(SectorCacheTestBase):
     """场景 12/13/14。"""
 
     def test_12_hash_mismatch_invalidates_meta(self):
+        """S3-7A P1-B 收紧：hash 不匹配的条目**不再降级返回业务值**。
+
+        迁移前（S3-3B）这里期望“返回被改写的数据、只把元数据降级”；r1 复审裁定
+        行情/资金流内容完整性未确认时不得作为业务值返回，所以现在必须是
+        “无数据 + meta mismatch”，行数也不能拿被篡改的数据来报。
+        """
         with self.http(sector_http(total=496)):
             self.get("/api/heatmap")
         cache = self.read_cache()
@@ -364,12 +370,14 @@ class TestMetaIntegrity(SectorCacheTestBase):
         self.restart()
         d._market_status = lambda: ("周末休市", False)
         with self.http(timeout_http()):
-            r, _ = self.get("/api/heatmap")
+            r, body = self.get("/api/heatmap")
         h = r.headers
         self.assertEqual(h["X-Data-Meta-Status"], "mismatch")
         self.assertEqual(h["X-Data-Completeness"], "unknown")
         self.assertIn("meta:hash_mismatch", h["X-Data-Missing"])
-        self.assertEqual(h["X-Data-Rows"], "3", "行数按当前数据如实报，不用旧元数据")
+        self.assertEqual(h["X-Data-Rows"], "unknown", "受损数据不得作为业务值返回")
+        self.assertEqual(body["code"], 500)
+        self.assertNotIn("data", body)
 
     def test_13_upstream_failure_falls_back_to_stale(self):
         with self.http(sector_http(total=496)):

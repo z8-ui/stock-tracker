@@ -8,8 +8,11 @@ import hashlib
 import json
 import math
 import os
+import shutil
+import tempfile
 import time
 import threading
+import contextlib
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -20,6 +23,9 @@ from market_calendar import load_calendar, is_trading_day
 # V2.1 S1：数据源访问开始走 Provider 体系（目前只搬了腾讯行情）
 from services.data import registry as _providers
 from services.data.providers.eastmoney_industry_pe import F9_SCALE
+# S3-7A：缓存信封 v2 + 参数化缓存键（纯函数层，不反向依赖 data_service）
+from services.data import cache_envelope as _envelope
+from services.data import cache_keys as _cache_keys
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -31,15 +37,119 @@ HEADERS = {
 # ==============================================================
 
 _CACHE_FILE = os.path.join(os.path.dirname(__file__), "_data_cache.json")
+_CACHE_LOCK_TIMEOUT = 2.0          # 秒；多进程文件锁等待上限（超时不写，可观测）
 
-def _load_cache():
-    """从文件加载缓存"""
+# S3-7A P1-C/P1-D：损坏文件只读保护（跨请求生效，只能人工/显式操作解除）
+_CACHE_READ_ONLY = {"reason": "", "detail": "", "at": None, "backup": ""}
+
+try:                                # Linux/WSL：真正的进程间文件锁
+    import fcntl as _fcntl
+except ImportError:                 # Windows 原生：不声称 flock 可用，按单进程设计
+    _fcntl = None
+
+
+class CacheCorrupt(Exception):
+    """缓存文件无法解析（写路径必须 fail closed，绝不返回空字典覆盖）。"""
+
+
+class CacheLockTimeout(Exception):
+    """等不到跨进程文件锁：本次不写，记录 lock_timeout。"""
+
+
+def _lock_file_path():
+    return _CACHE_FILE + ".lock"
+
+
+@contextlib.contextmanager
+def _cache_file_lock(timeout=None):
+    """`fcntl.flock` 排他锁，只包读-改-写，不包 Provider 网络请求。
+
+    Windows（无 fcntl）直接降级为进程内锁：单进程/单 worker 部署约束在
+    docs/V2.1_S3_7A_IMPLEMENTATION.md 里写明，不把线程锁冒充成跨进程 single-flight。
+    """
+    if _fcntl is None:
+        yield False
+        return
+    timeout = _CACHE_LOCK_TIMEOUT if timeout is None else timeout
+    fd = os.open(_lock_file_path(), os.O_CREAT | os.O_RDWR, 0o644)
+    deadline = time.time() + timeout
+    try:
+        while True:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise CacheLockTimeout("lock_timeout")
+                time.sleep(0.02)
+        yield True
+    finally:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _enter_cache_readonly(reason, detail=""):
+    """进入只读：先尽力备份 `.corrupt-<UTC>`，备份失败也必须只读。"""
+    if _CACHE_READ_ONLY["reason"]:
+        return
+    backup = ""
+    try:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        backup = "%s.corrupt-%s" % (_CACHE_FILE, stamp)
+        if os.path.exists(_CACHE_FILE):
+            shutil.copy2(_CACHE_FILE, backup)
+    except Exception as exc:
+        _CACHE_READ_ONLY.update({"reason": "backup_failed",
+                                 "detail": "%s;%s" % (detail, exc),
+                                 "at": time.time(), "backup": ""})
+        _note_cache_write(False, "backup_failed")
+        return
+    _CACHE_READ_ONLY.update({"reason": reason, "detail": str(detail)[:300],
+                             "at": time.time(), "backup": backup})
+
+
+def cache_readonly_state():
+    """给 /api/data-health 与测试：只读状态（空 reason = 可写）。"""
+    state = dict(_CACHE_READ_ONLY)
+    state["enabled"] = bool(state.get("reason"))
+    return state
+
+
+def clear_cache_readonly():
+    """显式管理动作（人工恢复后调用）；普通请求永远不自动解除。"""
+    _CACHE_READ_ONLY.update({"reason": "", "detail": "", "at": None, "backup": ""})
+
+
+def _load_cache_strict():
+    """写路径专用：解析失败抛 CacheCorrupt，不把损坏文件当空缓存。"""
     if not os.path.exists(_CACHE_FILE):
         return {}
     try:
         with open(_CACHE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except:
+            data = json.load(f)
+    except (IsADirectoryError, NotADirectoryError):
+        # 路径指向目录/父路径不存在：没有缓存文件可读，不属于“文件损坏”，
+        # 不能因此把进程锁进只读。
+        return {}
+    except (OSError, ValueError) as exc:
+        raise CacheCorrupt(str(exc))
+    if not isinstance(data, dict):
+        raise CacheCorrupt("cache_root_not_object")
+    return data
+
+
+def _load_cache():
+    """从文件加载缓存（读路径）。损坏 → 备份 + 只读，返回空视图但绝不覆盖原文件。"""
+    try:
+        return _load_cache_strict()
+    except CacheCorrupt as exc:
+        _enter_cache_readonly("corrupt_file", str(exc))
         return {}
 
 # 文件缓存锁：RLock 是因为 _cache_update() 内部还会调用 _save_cache()，
@@ -47,23 +157,85 @@ def _load_cache():
 _CACHE_LOCK = threading.RLock()
 
 def _save_cache(cache_dict):
-    """保存整份缓存到文件（临时文件 + 原子替换）。
+    """保存整份缓存到文件（唯一临时文件 + fsync + 原子替换）。
 
     注意：写单 key 请用 _cache_update()。整份覆盖只适合"我已经持有最新全量快照"的场景，
     否则并发下会把别人刚写进去的 key 覆盖掉。
 
     返回 True/False：写盘成功与否必须能被调用方识别（S3-3B r1）。
-    失败时旧文件保持原样（tmp + atomic replace），不会破坏已有合法缓存。
+    失败时旧文件保持原样，不会破坏已有合法缓存。
+
+    S3-7A：临时文件名唯一（`tempfile.mkstemp`），不再共用固定 `.tmp`；
+    写完 flush + fsync 再 `os.replace`，避免多进程争用同一临时路径或半截 JSON。
     """
+    tmp = None
     try:
         with _CACHE_LOCK:
-            tmp = _CACHE_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
+            directory = os.path.dirname(os.path.abspath(_CACHE_FILE)) or "."
+            fd, tmp = tempfile.mkstemp(prefix=".data_cache.", suffix=".tmp",
+                                       dir=directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(cache_dict, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, _CACHE_FILE)
+            tmp = None
+            try:                      # 目录 fsync（加固项，失败不影响本次写入）
+                dfd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
         return True
     except Exception:
         return False
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+# S3-7A：写盘结果可观测（/api/data-health）。不参与业务判断，失败不影响已返回数据。
+_CACHE_WRITE_STATS = {
+    "ok": 0, "failed": 0, "lock_timeout": 0, "write_failed": 0,
+    "unknown_version": 0, "backup_failed": 0, "readonly": 0,
+    "last_reason": "", "last_key": "", "last_at": None,
+}
+
+
+def _note_cache_write(ok, reason="", cache_key=""):
+    try:
+        with _CACHE_LOCK:
+            if ok:
+                _CACHE_WRITE_STATS["ok"] += 1
+                _CACHE_WRITE_STATS["last_reason"] = ""
+            else:
+                _CACHE_WRITE_STATS["failed"] += 1
+                bucket = {
+                    "write_failed": "write_failed",
+                    "unknown_version": "unknown_version",
+                    "backup_failed": "backup_failed",
+                    "lock_timeout": "lock_timeout",
+                }.get(reason)
+                if bucket is None and str(reason).startswith("readonly"):
+                    bucket = "readonly"
+                if bucket:
+                    _CACHE_WRITE_STATS[bucket] += 1
+                _CACHE_WRITE_STATS["last_reason"] = str(reason)[:200]
+            _CACHE_WRITE_STATS["last_key"] = cache_key
+            _CACHE_WRITE_STATS["last_at"] = time.time()
+    except Exception:
+        pass
+
+
+def cache_write_stats():
+    """给 /api/data-health 的快照（进程内计数，重启清零）。"""
+    with _CACHE_LOCK:
+        return dict(_CACHE_WRITE_STATS)
 
 
 def _cache_update(cache_key, data, fetched_at, meta=None, drop_meta=False):
@@ -82,22 +254,71 @@ def _cache_update(cache_key, data, fetched_at, meta=None, drop_meta=False):
         元数据生成失败时必须走这里，否则"新数据 + 旧元数据"可能因内容相同而继续被信任。
       - 返回写盘结果（True/False）。失败时内存可能已更新、磁盘仍是旧数据，
         调用方必须据此把本次响应的完整性降级为 unknown。
+
+    S3-7A（P1-A/P1-B/P1-C）：
+      - 有 `meta` 时写 **v2 信封**（key/params/hash/bind_hash/时间/来源全部绑定），
+        同一事务内写 schema=1 镜像供旧代码回滚读取；
+      - 未知版本/损坏信封原样保留，拒绝覆盖（`unknown_version`）；
+      - 信封构造失败（null 数据、缺抓取时间、Mock、NaN、params 不符）一律
+        **fail closed**：不写数据、不动旧文件，返回 False。
     """
-    with _CACHE_LOCK:
-        cache = _load_cache()
-        cache[cache_key] = {"__data": data, "fetched_at": fetched_at}
-        store = cache.get(_META_NAMESPACE)
-        if not isinstance(store, dict):
-            store = {}
-        if meta is not None:
-            store[cache_key] = meta
-        elif drop_meta:
-            store.pop(cache_key, None)
-        if store:
-            cache[_META_NAMESPACE] = store
-        elif _META_NAMESPACE in cache:
-            cache.pop(_META_NAMESPACE, None)
-        return _save_cache(cache)
+    if _CACHE_READ_ONLY["reason"]:
+        # 损坏文件/备份失败后：不写内存、不写文件，只返回已有数据或 miss。
+        _note_cache_write(False, "readonly:%s" % _CACHE_READ_ONLY["reason"], cache_key)
+        return False
+    try:
+        with _CACHE_LOCK:
+            with _cache_file_lock():
+                return _cache_update_locked(cache_key, data, fetched_at, meta, drop_meta)
+    except CacheLockTimeout:
+        _note_cache_write(False, "lock_timeout", cache_key)
+        return False
+    except CacheCorrupt as exc:
+        _enter_cache_readonly("corrupt_file", str(exc))
+        _note_cache_write(False, "readonly:corrupt_file", cache_key)
+        return False
+
+
+def _cache_update_locked(cache_key, data, fetched_at, meta=None, drop_meta=False):
+    """读-改-写的临界区（线程锁 + flock 已由调用方持有）。"""
+    cache = _load_cache_strict()
+    allowed, why = _envelope.may_overwrite(cache.get(cache_key))
+    if not allowed:
+        # P1-C：不得自动覆盖未知版本条目；写其他 key 时也必须保留它。
+        _note_cache_write(False, "unknown_version", cache_key)
+        return False
+
+    entry = None
+    mirror = meta
+    if meta is not None:
+        params = _cache_keys.params_for_key(cache_key)
+        try:
+            entry = _envelope.build_entry(
+                cache_key, data, fetched_at,
+                source=(meta or {}).get("source") or "",
+                params=params, meta=meta)
+        except _envelope.EnvelopeError as exc:
+            # 不写新数据，也不删旧镜像：磁盘保持上一份自洽的旧版本。
+            _note_cache_write(False, "envelope:%s" % exc, cache_key)
+            return False
+        mirror = _envelope.build_mirror_v1(entry)
+
+    cache[cache_key] = (entry if entry is not None
+                        else {"__data": data, "fetched_at": fetched_at})
+    store = cache.get(_META_NAMESPACE)
+    if not isinstance(store, dict):
+        store = {}
+    if mirror is not None:
+        store[cache_key] = mirror
+    elif drop_meta:
+        store.pop(cache_key, None)
+    if store:
+        cache[_META_NAMESPACE] = store
+    elif _META_NAMESPACE in cache:
+        cache.pop(_META_NAMESPACE, None)
+    ok = _save_cache(cache)
+    _note_cache_write(ok, "" if ok else "write_failed", cache_key)
+    return ok
 
 
 # ==============================================================
@@ -193,6 +414,40 @@ def _meta_trust(record, data, fetched_at):
     return "ok"
 
 
+def _v2_meta_view(cache_key, params=None):
+    """把 v2 信封折算成 `data_meta()` 使用的 schema=1 视图（S3-7A P1-A）。
+
+    返回 `(record, status)`：
+
+    * 不是 v2 条目 → `(None, None)`，调用方继续走旧的 `__data_meta__` 镜像路径；
+    * v2 全字段通过 → `(镜像, "ok")`；
+    * 只有时间/来源不一致 → `(镜像, "fetched_at"|"mismatch")`，数据可用但**不得**
+      complete/fresh；
+    * hash/bind/Mock/未知版本 → `(None, "mismatch"|"schema")`，不得沿用任何旧结论。
+    """
+    with _CACHE_LOCK:
+        raw = _load_cache().get(cache_key)
+    if not isinstance(raw, dict) or "__data" not in raw:
+        return None, None
+    if _envelope.classify(raw) != "v2":
+        return None, None
+    if params is None:
+        params = _cache_keys.params_for_key(cache_key)
+    result = _envelope.read_entry(raw, cache_key, params)
+    if result.status == _envelope.READ_OK_V2:
+        return _envelope.build_mirror_v1(raw), "ok"
+    if result.status == _envelope.READ_META_MISMATCH:
+        fields = result.reason.split(",")
+        return _envelope.build_mirror_v1(raw), (
+            "fetched_at" if "fetched_at" in fields else "mismatch")
+    if result.status in (_envelope.READ_UNSUPPORTED_VERSION,
+                         _envelope.READ_CORRUPT_SHAPE):
+        return None, "schema"
+    if result.status == _envelope.READ_PARAMS_MISMATCH:
+        return None, "missing"
+    return None, "mismatch"
+
+
 def data_meta(cache_key, served_from=None, trace=None, data=None):
     """S3-3B：把持久化旁路元数据 + 当前缓存数据合成对外三维度。
 
@@ -259,7 +514,18 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
         if explicit_none:
             out["fetched_at"] = None
             out["fetched_at_iso"] = None
-        out["meta_status"] = "orphan" if record else "missing"
+        # S3-7A：v2 条目被拒绝（hash/bind/Mock/未知版本）时，如实报告原因，
+        # 不能让 orphan/missing 把“这条缓存不可信”说成“没有元数据”。
+        _v2_rec, v2_status = _v2_meta_view(cache_key)
+        if v2_status in ("mismatch", "schema", "fetched_at"):
+            out["meta_status"] = v2_status
+            out["missing"] = {
+                "mismatch": ["meta:hash_mismatch"],
+                "schema": ["meta:schema_unsupported"],
+                "fetched_at": ["meta:fetched_at_mismatch"],
+            }.get(v2_status, [])
+        else:
+            out["meta_status"] = "orphan" if record else "missing"
         if trace.get("fetch_failed"):
             out["fetch_status"] = "failed"      # 本次确实打了上游、并且失败了
         elif trace.get("fetch_empty"):
@@ -283,6 +549,14 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
         return out
 
     status = _meta_trust(record, served_data, version)
+    # S3-7A：v2 是唯一真源；只有“纯时间/来源不一致”才允许降级，其余一律不可信。
+    v2_record, v2_status = _v2_meta_view(cache_key)
+    if v2_record is not None:
+        record = v2_record
+    if v2_status is not None:
+        status = "ok" if v2_status == "ok" else v2_status
+        if status == "ok":
+            status = _meta_trust(record, served_data, version)
     if status != "ok":
         out["meta_status"] = status
         out["missing"] = {
@@ -330,6 +604,10 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
     out["freshness"] = _freshness_of(out["fetched_at"], served)
     if served == "file_fallback":
         out["fetch_status"] = "failed"      # 本次抓取失败后才退回的旧数据
+    elif served == "network":
+        # 持久化镜像里的 fetch_status 固定 not_attempted（历史版本状态不能冒充
+        # 本次请求）；本次确实打了上游并成功，请求状态在这里补。
+        out["fetch_status"] = "success"
     if trace.get("fetch_failed") and served_data is not None:
         out["fetch_status"] = "failed"
     elif trace.get("fetch_empty") and served_data is not None:
@@ -444,18 +722,22 @@ def _get_from_cache(key):
     return None
 
 
-def _memory_entry(value, ts):
+def _memory_entry(value, ts, params=None):
     """构造可验证的内存条目：只有成功 Provider 写入才带 verified 标记。
 
     verified 只代表“这份内存值由一次已通过校验的抓取产生”，不是全局抓取状态；
     hash 用来防止测试/其他代码随后原地篡改同一条目仍被当成真实数据。
+    S3-7A：同时记录 params，内存层也要能拒绝“同键不同参数”的串味条目。
     """
-    return {
+    entry = {
         "data": value,
         "time": ts,
         "verified": True,
         "verified_hash": _fingerprint(value),
     }
+    if params is not None:
+        entry["params"] = dict(params)
+    return entry
 
 
 def _set_in_cache(key, data):
@@ -554,7 +836,8 @@ def _spawn_refresh(cache_key, fetcher, validate_fn, meta_fn=None):
                 else:
                     _cache_update(cache_key, fresh, ts)
                 with _CACHE_LOCK:
-                    _IN_MEMORY_CACHE[cache_key] = _memory_entry(fresh, ts)
+                    _IN_MEMORY_CACHE[cache_key] = _memory_entry(
+                        fresh, ts, _cache_keys.params_for_key(cache_key))
                     _LAST_SUCCESS[cache_key] = ts
         except Exception:
             pass          # 后台刷新失败不影响前台：旧内存/文件缓存原样保留
@@ -674,6 +957,9 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
     status, is_trading = _market_status()
     ttl = ttl or _IN_MEMORY_TTL
     now = time.time()
+    # S3-7A：参数是缓存身份的一部分。所有层（内存/SWR/single-flight/文件/休市/force）
+    # 都用同一个 scoped key，并从键解析出同一份 params 做校验。
+    params = _cache_keys.params_for_key(cache_key)
 
     def _mark(where, version=None):
         """记录本次实际返回来源 + **该返回值所属的缓存版本**（r2）。
@@ -713,7 +999,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
 
     def _store(value, ts=None):
         ts = ts if ts is not None else now
-        _IN_MEMORY_CACHE[cache_key] = _memory_entry(value, ts)
+        _IN_MEMORY_CACHE[cache_key] = _memory_entry(value, ts, params)
         _LAST_SUCCESS[cache_key] = ts
         # 旁路元数据与业务数据同一次落盘（S3-3B）；生成失败也不能影响主流程，
         # 但必须**同一次**把旧元数据删掉 —— 否则"新数据 + 旧元数据"可能因内容
@@ -733,29 +1019,74 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
             trace["persisted"] = bool(persisted)
         return value
 
-    def _file_cache():
-        """返回 (注入标注后的值, 该缓存条目的 fetched_at)；无缓存返回 (None, None)。
+    def _memory_usable(mem):
+        """内存条目也要过一遍“参数 + Mock + hash”三道闸（S3-7A P0-A/P0-B）。
 
-        r2：把 fetched_at 一并交出去 —— 调用方要把它当作"这份数据的版本"记进 trace，
-        供 data_meta() 校验元数据属于同一轮抓取。旧格式（裸 list）没有时间戳，版本为 None。
+        测试/旧代码手工塞进来的条目没有 verified_hash，保持兼容（不因缺字段否定）；
+        但一旦带了 hash 或 params，就必须对得上。
+        """
+        if not mem:
+            return False
+        stored_params = mem.get("params")
+        if stored_params is not None and params is not None \
+                and not _cache_keys.params_equal(stored_params, params):
+            if trace is not None:
+                trace["cache_rejected"] = "params_mismatch"
+            return False
+        value = mem.get("data")
+        if _envelope.value_declares_mock(value):
+            if trace is not None:
+                trace["mock_rejected"] = True
+            return False
+        verified_hash = mem.get("verified_hash")
+        if verified_hash is not None:
+            try:
+                if verified_hash != _envelope.data_hash(value):
+                    if trace is not None:
+                        trace["cache_rejected"] = "memory_hash_mismatch"
+                    return False
+            except _envelope.EnvelopeError:
+                if trace is not None:
+                    trace["cache_rejected"] = "memory_hash_error"
+                return False
+        return True
+
+    def _file_cache():
+        """返回 (注入标注后的值, 该缓存条目的 fetched_at)；无可用缓存返回 (None, None)。
+
+        S3-7A：文件层统一经过 `cache_envelope.read_entry()`。hash/bind 不匹配、
+        Mock、未知版本、params 不符都**不返回业务值**（P1-B/P1-C）；
+        只有纯时间/来源元数据不一致时，才允许降级返回并标记 untrusted。
         """
         with _CACHE_LOCK:
             raw = _load_cache().get(cache_key)
         if raw is None:
             return None, None
-        if isinstance(raw, dict) and "__data" in raw:
-            val, fetched_at = raw["__data"], raw.get("fetched_at")
-        else:
-            # 旧格式（有数据、无时间戳）：不猜时间，asof=None 表示"抓取时间未知"
-            val, fetched_at = raw, None
+        result = _envelope.read_entry(raw, cache_key, params)
+        if not result.usable:
+            if trace is not None:
+                trace["cache_rejected"] = result.status
+                trace["cache_reason"] = result.reason
+            return None, None
+        if trace is not None and result.status == _envelope.READ_META_MISMATCH:
+            trace["meta_untrusted"] = result.reason
+        val, fetched_at = result.data, result.fetched_at
         if fetched_at:
             # 重启后把落盘的抓取时间补回内存，/api/ready 与前端时间戳才有依据
             _LAST_SUCCESS.setdefault(cache_key, fetched_at)
         return _inject(val, fetched_at), fetched_at
 
     def _ok(v):
-        """None 永远不算有效数据：宁可显示"暂无数据"，也不能把 null 存进缓存。"""
+        """None 永远不算有效数据：宁可显示"暂无数据"，也不能把 null 存进缓存。
+
+        S3-7A：行级 Mock 也不算有效数据 —— 不管 Provider 怎么说，Mock 不能
+        进入生产响应（`meta.is_mock=false` 也不能覆盖）。
+        """
         if v is None:
+            return False
+        if _envelope.value_declares_mock(v):
+            if trace is not None:
+                trace["mock_rejected"] = True
             return False
         return validate_fn is None or validate_fn(v)
 
@@ -789,6 +1120,11 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
 
     if is_trading:
         mem = _IN_MEMORY_CACHE.get(cache_key)
+        if not _memory_usable(mem):
+            if mem is not None:
+                # 参数不符/行内 Mock/内容被篡改：摘掉，不能让它参与 SWR 或命中。
+                _IN_MEMORY_CACHE.pop(cache_key, None)
+            mem = None
         # 1) 新鲜内存 → 直接返回
         if mem and (now - mem["time"]) < ttl:
             _bump("hit")
@@ -811,7 +1147,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
             evt = other
             evt.wait(5)  # 别人正在构建：最多等 5 秒
             mem = _IN_MEMORY_CACHE.get(cache_key)
-            if mem:
+            if mem and _memory_usable(mem):
                 _bump("hit")
                 _mark("memory", mem["time"])   # 等别人构建完再读内存 = 内存命中，不是读文件
                 return _inject(mem["data"], mem["time"])
@@ -1066,7 +1402,7 @@ def _sector_meta_from(res, value, ts, cache_key, mode):
         "notes": [str(n) for n in (extra.get("notes") or [])],
         "duplicates": int(extra.get("duplicates") or 0),
         "asof": res.asof or "",
-        "asof_source": "upstream" if res.asof else "unknown",
+        "asof_source": "provider" if res.asof else "unknown",
     })
     return meta
 
@@ -1525,18 +1861,57 @@ def get_stock_money_flow(stock_code, days=20):
       f51 日期 / f52 主力净额 / f53 小单 / f54 中单 / f55 大单 / f56 超大单
     主力 = 大单 + 超大单（已对 13 只自选股逐日核对一致）
     返回 {dates, flows:{super_large,large,middle,small}, unit, is_mock}
-    接口失败返回 None → 路由显示"暂无数据"，不再随机兜底
+    接口失败返回 None → 路由显示“暂无数据”，不再随机兜底
+
+    S3-7A（P0-A）：缓存键带天数 —— `stockflow_hist_{code}_d{days}`。
+    5 天与 20 天在内存/SWR/single-flight/文件/休市/force 各层都是两个独立条目，
+    旧未 scoped 键 `stockflow_hist_{code}` 保留但不读取（参数未知，不猜口径）。
     """
+    key = _cache_keys.stockflow_hist_key(stock_code, days)
+    days = int(days)
+    captured = {}
+
     def fetch():
         # 请求与解析都在 Provider（services/data/providers/eastmoney_flow.py）：
         # klines 列序固定（不跟随 fields2）、元→亿、只取最近 days 行；失败返回 None，不补零不编日期。
         result = _providers.call("eastmoney_flow", mode="history",
                                  code=stock_code, days=days)
+        captured["res"] = result
         return result.data if result.ok() else None
 
-    return _cached_get(f"stockflow_hist_{stock_code}", fetch,
+    def _meta(value, ts):
+        """v2 旁路元数据：只记录这次抓取的事实，不写请求级 fetch_status。"""
+        res = captured.get("res")
+        dates = value.get("dates") if isinstance(value, dict) else None
+        rows = len(dates) if isinstance(dates, list) else None
+        completeness = "unknown"
+        if rows is not None:
+            completeness = "complete" if rows >= days else "partial"
+        asof, asof_source = "", "unknown"
+        if res is not None and getattr(res, "asof", ""):
+            asof, asof_source = str(res.asof), "provider"
+        elif isinstance(dates, list) and dates:
+            asof, asof_source = str(dates[-1]), "derived"
+        return {
+            "schema": _META_SCHEMA,
+            "cache_key": key,
+            "source": ((res.source if res is not None else "") or "eastmoney_flow"),
+            "completeness": completeness,
+            "rows": rows,
+            "total": days,
+            "missing": [],
+            "missing_pages": [],
+            "notes": [] if res is not None else ["no_provider_result"],
+            "duplicates": 0,
+            "fetched_at": float(ts),
+            "asof": asof,
+            "asof_source": asof_source,
+            "is_mock": bool(isinstance(value, dict) and value.get("is_mock")),
+        }
+
+    return _cached_get(key, fetch,
                        validate_fn=lambda x: bool(x and x.get("dates")),
-                       source="eastmoney", ttl=300)
+                       source="eastmoney", ttl=300, meta_fn=_meta)
 
 
 # ==============================================================

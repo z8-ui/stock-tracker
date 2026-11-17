@@ -38,6 +38,9 @@ config_local.py
 
 # 运行时缓存（交易日数据快照，休盘时段恢复）
 _data_cache.json
+_data_cache.json.lock
+_data_cache.json.corrupt-*
+.data_cache.*.tmp
 
 # AI 分析结果缓存（本地文件，避免重复调用 DeepSeek）
 ai_cache.json
