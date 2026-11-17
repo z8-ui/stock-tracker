@@ -17,6 +17,10 @@ import data_service as d
 import routes
 from flask import Flask
 from services.data.base import ProviderResult
+try:                                    # `python -m unittest tests.x`
+    from tests import offline_guard
+except ImportError:                     # `unittest discover -s tests`
+    import offline_guard
 
 
 def mock_rows():
@@ -61,8 +65,12 @@ class MockGuardTestBase(unittest.TestCase):
         with d._CACHE_LOCK:
             d._IN_FLIGHT.clear()
         d._market_status = lambda: ("交易中", True)
+        # 禁止孤儿 SWR 线程在 mock 撤销后真的打上游（见 tests/offline_guard.py）
+        self._net = offline_guard.install(self)
 
     def tearDown(self):
+        # 先等后台 SWR 线程收尾（它们可能在 mock 撤销后仍持有本次请求的 fetcher）
+        d.wait_background(2.0)
         d._CACHE_FILE = self._cache
         d._market_status = self._status
         d._IN_MEMORY_CACHE.clear()
@@ -587,7 +595,12 @@ class ConcurrencyGuard(MockGuardTestBase):
                     for _, t in results]
         self.assertEqual(statuses.count("failed"), 1)
         self.assertEqual(statuses.count("not_attempted"), 7)
-        self.assertTrue(all(out is None for out, _ in results))
+        self.assertTrue(all(out is None for out, _ in results),
+                        "文件 Mock 拒绝失败: %r file=%s exists=%s raw=%r" % (
+                            [(out is not None, t) for out, t in results],
+                            d._CACHE_FILE, os.path.exists(d._CACHE_FILE),
+                            open(d._CACHE_FILE, encoding="utf-8").read()[:300]
+                            if os.path.exists(d._CACHE_FILE) else None))
 
     def test_successful_repair_8_waiters_request_local_status(self):
         """P2 r2：成功恢复仍只 1 次 Provider；7 个 waiter 本次请求记 not_attempted。"""
@@ -649,8 +662,11 @@ class ConcurrencyGuard(MockGuardTestBase):
         self.assertEqual(len(results), 8)
         self.assertEqual(count, 1, "8 并发同 key 只允许 1 次同步上游")
         self.assertTrue(all(out is None for out, _ in results),
-                        "Mock 降级时不应有请求拿到数据: %r" % (
-                            [(out is not None, trace) for out, trace in results],))
+                        "Mock 降级时不应有请求拿到数据: %r file=%s exists=%s mem=%r" % (
+                            [(out is not None, trace) for out, trace in results],
+                            d._CACHE_FILE, os.path.exists(d._CACHE_FILE),
+                            {k: (v.get("verified"), v.get("time")) for k, v in
+                             list(d._IN_MEMORY_CACHE.items())}))
         leader = [t for _, t in results if t.get("fetch_failed")]
         waiters = [t for _, t in results if not t.get("fetch_failed")]
         self.assertEqual(len(leader), 1)

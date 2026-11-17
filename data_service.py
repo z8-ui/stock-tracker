@@ -173,6 +173,10 @@ def _load_cache():
 # 同一线程要能重入；同时这把锁也保护 _IN_FLIGHT（见下面 _inflight_*）。
 _CACHE_LOCK = threading.RLock()
 
+# 后台刷新（SWR）线程登记：测试与停机可等待，避免孤儿线程跨用例写缓存
+_BG_THREADS = set()
+_BG_LOCK = threading.Lock()
+
 def _save_cache(cache_dict):
     """保存整份缓存到文件（唯一临时文件 + fsync + 原子替换）。
 
@@ -812,6 +816,51 @@ def _refresh_is_valid(fresh, validate_fn, existing):
     return True
 
 
+def _spawn_background(target, name="bg"):
+    """登记式的后台线程：便于测试/停机等待，避免“孤儿 SWR 线程”跨用例写缓存。
+
+    S3-7A 实测背景：SWR 线程若在测试的 mock 撤销后才完成，会真的打上游并把
+    数据写进*下一个*用例的临时缓存文件。生产上无害（本来就是后台刷新），
+    但测试必须能 join 到它，否则隔离性无法证明。
+    """
+    def _run():
+        try:
+            target()
+        finally:
+            with _BG_LOCK:
+                _BG_THREADS.discard(threading.current_thread())
+
+    t = threading.Thread(target=_run, name=name, daemon=True)
+    if not isinstance(t, threading.Thread):
+        # 测试可能把 threading.Thread 换成“内联执行”的假线程：不登记，直接跑
+        return t.start()
+    with _BG_LOCK:
+        _BG_THREADS.add(t)
+    t.start()
+    return t
+
+
+def background_threads():
+    """仍在运行的后台刷新线程（只读观测）。"""
+    with _BG_LOCK:
+        return [t for t in _BG_THREADS
+                if getattr(t, "is_alive", lambda: False)()]
+
+
+def wait_background(timeout=2.0):
+    """等待后台刷新线程结束；返回仍未结束的线程名列表（供测试/停机）。"""
+    deadline = time.time() + max(0.0, timeout)
+    while True:
+        alive = background_threads()
+        if not alive or time.time() >= deadline:
+            return [t.name for t in alive]
+        for t in alive:
+            join = getattr(t, "join", None)
+            if join is None:
+                continue
+            join(min(0.05, max(0.0, deadline - time.time())))
+
+
 def _spawn_refresh(cache_key, fetcher, validate_fn, meta_fn=None):
     """SWR 后台刷新：不阻塞当前请求，重建成功后更新内存 + 文件缓存。
 
@@ -861,7 +910,7 @@ def _spawn_refresh(cache_key, fetcher, validate_fn, meta_fn=None):
         finally:
             _inflight_release(cache_key, evt)
 
-    threading.Thread(target=_refresh, daemon=True).start()
+    _spawn_background(_refresh, "swr:%s" % cache_key)
 
 
 def _get(url, params=None, timeout=8):
