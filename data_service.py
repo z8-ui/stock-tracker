@@ -40,7 +40,7 @@ _CACHE_FILE = os.path.join(os.path.dirname(__file__), "_data_cache.json")
 _CACHE_LOCK_TIMEOUT = 2.0          # 秒；多进程文件锁等待上限（超时不写，可观测）
 
 # S3-7A P1-C/P1-D：损坏文件只读保护（跨请求生效，只能人工/显式操作解除）
-_CACHE_READ_ONLY = {"reason": "", "detail": "", "at": None, "backup": ""}
+_CACHE_READ_ONLY = {"reason": "", "detail": "", "at": None, "backup": "", "path": ""}
 
 try:                                # Linux/WSL：真正的进程间文件锁
     import fcntl as _fcntl
@@ -94,9 +94,23 @@ def _cache_file_lock(timeout=None):
             pass
 
 
+def _cache_readonly_active():
+    """只读闩锁只对“进入只读时那个文件”生效。
+
+    换了缓存文件（测试隔离、运维改路径）时旧闩锁不再适用——否则一次历史损坏
+    会把后续完全无关的新缓存文件也永久锁死。同一路径仍然必须显式解除。
+    """
+    if not _CACHE_READ_ONLY["reason"]:
+        return False
+    try:
+        return os.path.realpath(_CACHE_READ_ONLY.get("path") or "") == os.path.realpath(_CACHE_FILE)
+    except Exception:
+        return False
+
+
 def _enter_cache_readonly(reason, detail=""):
     """进入只读：先尽力备份 `.corrupt-<UTC>`，备份失败也必须只读。"""
-    if _CACHE_READ_ONLY["reason"]:
+    if _cache_readonly_active():
         return
     backup = ""
     try:
@@ -107,23 +121,26 @@ def _enter_cache_readonly(reason, detail=""):
     except Exception as exc:
         _CACHE_READ_ONLY.update({"reason": "backup_failed",
                                  "detail": "%s;%s" % (detail, exc),
-                                 "at": time.time(), "backup": ""})
+                                 "at": time.time(), "backup": "",
+                                 "path": os.path.realpath(_CACHE_FILE)})
         _note_cache_write(False, "backup_failed")
         return
     _CACHE_READ_ONLY.update({"reason": reason, "detail": str(detail)[:300],
-                             "at": time.time(), "backup": backup})
+                             "at": time.time(), "backup": backup,
+                             "path": os.path.realpath(_CACHE_FILE)})
 
 
 def cache_readonly_state():
-    """给 /api/data-health 与测试：只读状态（空 reason = 可写）。"""
+    """给 /api/data-health 与测试：只读状态（enabled=False 表示当前文件可写）。"""
     state = dict(_CACHE_READ_ONLY)
-    state["enabled"] = bool(state.get("reason"))
+    state["enabled"] = _cache_readonly_active()
     return state
 
 
 def clear_cache_readonly():
     """显式管理动作（人工恢复后调用）；普通请求永远不自动解除。"""
-    _CACHE_READ_ONLY.update({"reason": "", "detail": "", "at": None, "backup": ""})
+    _CACHE_READ_ONLY.update({"reason": "", "detail": "", "at": None,
+                             "backup": "", "path": ""})
 
 
 def _load_cache_strict():
@@ -262,7 +279,7 @@ def _cache_update(cache_key, data, fetched_at, meta=None, drop_meta=False):
       - 信封构造失败（null 数据、缺抓取时间、Mock、NaN、params 不符）一律
         **fail closed**：不写数据、不动旧文件，返回 False。
     """
-    if _CACHE_READ_ONLY["reason"]:
+    if _cache_readonly_active():
         # 损坏文件/备份失败后：不写内存、不写文件，只返回已有数据或 miss。
         _note_cache_write(False, "readonly:%s" % _CACHE_READ_ONLY["reason"], cache_key)
         return False
