@@ -131,6 +131,7 @@ class Base(unittest.TestCase):
 
         self._patches = [
             mock.patch.object(ds, "_load_cache", side_effect=load),
+            mock.patch.object(ds, "_load_cache_strict", side_effect=load),
             mock.patch.object(ds, "_save_cache", side_effect=save),
             mock.patch.object(ds, "_cache_update", side_effect=update),
             mock.patch.object(ds, "_market_status", return_value=("交易中", True)),

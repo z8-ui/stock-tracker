@@ -167,3 +167,247 @@ class TestX12CorruptAndLock(MultiProcessBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ==============================================================
+#  S3-7A r2 / P1-A：删除路径必须与写入共用跨进程事务
+#
+#  r1 的 _drop_fin_file / _drop_industry_pe_file 只持进程内 _CACHE_LOCK，
+#  然后 _load_cache() + _save_cache() 整份覆盖：另一个进程在两者之间写入的
+#  键会被旧快照抹掉（lost update）。下面用**真实子进程**复现两种交错：
+#    A 已读到旧快照并暂停在写盘前；B 写入另一个键 / 同键新值。
+#  r2 的删除事务持有 flock，B 会等 A 提交后再读-改-写，双方的键都保留。
+# ==============================================================
+
+
+def _read_json(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _write_json(path, payload):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+
+
+def _slow_delete_fin_proc(cache_file, expected_hash, expected_ts, saving, go, out):
+    """A：删除 fin_600519；在 _save_cache 真正落盘前停住，让 B 有机会写入。"""
+    import data_service as child
+    child._CACHE_FILE = cache_file
+    child._CACHE_LOCK_TIMEOUT = 10.0
+    child._IN_MEMORY_CACHE.clear()
+    child.clear_cache_readonly()
+    original = child._save_cache
+
+    def slow_save(cache):
+        saving.set()
+        time.sleep(0.8)                 # 给 B 足够时间完成它的一次写入
+        return original(cache)
+
+    child._save_cache = slow_save
+    go.wait(20)
+    try:
+        try:
+            ok = child._drop_fin_file("600519", expected_hash=expected_hash,
+                                      expected_fetched_at=expected_ts)
+        except TypeError:               # r1 签名：没有版本参数
+            ok = child._drop_fin_file("600519")
+        out.put({"ok": bool(ok), "error": ""})
+    except Exception as exc:
+        out.put({"ok": False, "error": repr(exc)})
+
+
+def _slow_delete_industry_proc(cache_file, expected_hash, expected_ts, saving, go, out):
+    import data_service as child
+    child._CACHE_FILE = cache_file
+    child._CACHE_LOCK_TIMEOUT = 10.0
+    child._IN_MEMORY_CACHE.clear()
+    child.clear_cache_readonly()
+    original = child._save_cache
+
+    def slow_save(cache):
+        saving.set()
+        time.sleep(0.8)
+        return original(cache)
+
+    child._save_cache = slow_save
+    go.wait(20)
+    try:
+        try:
+            child._drop_industry_pe_file("600519", expected_hash=expected_hash,
+                                         expected_fetched_at=expected_ts)
+            ok = True
+        except TypeError:
+            child._drop_industry_pe_file("600519")
+            ok = True
+        out.put({"ok": bool(ok), "error": ""})
+    except Exception as exc:
+        out.put({"ok": False, "error": repr(exc)})
+
+
+def _write_after_signal_proc(cache_file, key, value, meta, saving, out):
+    """B：等 A 暂停在写盘前，再写一个键。r2 会等 A 释放 flock 后才提交。"""
+    import data_service as child
+    child._CACHE_FILE = cache_file
+    child._CACHE_LOCK_TIMEOUT = 10.0
+    child._IN_MEMORY_CACHE.clear()
+    child.clear_cache_readonly()
+    saving.wait(20)
+    t0 = time.time()
+    try:
+        ok = child._cache_update(key, value, time.time(), meta=meta)
+        out.put({"ok": bool(ok), "elapsed": round(time.time() - t0, 3),
+                 "error": ""})
+    except Exception as exc:
+        out.put({"ok": False, "elapsed": round(time.time() - t0, 3),
+                 "error": repr(exc)})
+
+
+class DeleteTransactionBase(MultiProcessBase):
+    def _run_pair(self, delete_proc, delete_args, key, value, meta):
+        ctx = mp.get_context("fork")
+        saving, go = ctx.Event(), ctx.Event()
+        q = ctx.Queue()
+        a = ctx.Process(target=delete_proc,
+                        args=(d._CACHE_FILE,) + delete_args + (saving, go, q))
+        b = ctx.Process(target=_write_after_signal_proc,
+                        args=(d._CACHE_FILE, key, value, meta, saving, q))
+        a.start()
+        b.start()
+        go.set()                       # A 开始读旧缓存
+        results = {}
+        for _ in range(2):
+            try:
+                item = q.get(timeout=30)
+            except Exception:
+                break
+            results["delete" if "elapsed" not in item else "write"] = item
+        a.join(30)
+        b.join(30)
+        self.assertEqual(a.exitcode, 0, "删除子进程异常")
+        self.assertEqual(b.exitcode, 0, "写入子进程异常")
+        self.assertIn("delete", results)
+        self.assertIn("write", results)
+        return results
+
+
+class TestT21DeleteVersusOtherKeyWrite(DeleteTransactionBase):
+    def test_delete_then_other_key_write_keeps_both(self):
+        old = {"eps": 1.0, "bps": 2.0}
+        ts = time.time() - 60
+        _write_json(d._CACHE_FILE, {"fin_600519": {"__data": old, "fetched_at": ts}})
+        expected = d._envelope.data_hash(old)
+        value = [{"row": 1, "pid": os.getpid()}]
+        meta = {"source": "multiproc", "completeness": "unknown", "rows": 1,
+                "total": None, "asof": "2026-11-17", "asof_source": "provider"}
+        res = self._run_pair(_slow_delete_fin_proc, (expected, ts),
+                             "sector_flow", value, meta)
+        self.assertTrue(res["delete"]["ok"], res["delete"])
+        self.assertTrue(res["write"]["ok"], "B 的写入不得因锁超时失败: %r" % res["write"])
+        cache = self.read_file()
+        self.assertNotIn("fin_600519", cache, "A 应删除自己验证过的旧条目")
+        self.assertIn("sector_flow", cache, "A 不得用旧快照抹掉 B 刚写入的键")
+        self.assertEqual(cache["sector_flow"]["__data"], value)
+
+
+class TestT22SameKeyRefreshVersusStaleDelete(DeleteTransactionBase):
+    def test_new_valid_data_survives_old_entry_delete(self):
+        old = {"eps": float("inf"), "bps": 1.0}       # 旧非法条目（非规范 JSON）
+        ts = time.time() - 60
+        _write_json(d._CACHE_FILE, {"fin_600519": {"__data": old, "fetched_at": ts}})
+        expected = d._fingerprint(old)
+        new = {"eps": 1.23, "bps": 4.56}
+        res = self._run_pair(_slow_delete_fin_proc, (expected, ts),
+                             "fin_600519", new, None)
+        self.assertTrue(res["delete"]["ok"], res["delete"])
+        self.assertTrue(res["write"]["ok"], res["write"])
+        cache = self.read_file()
+        self.assertIn("fin_600519", cache, "B 刚写入的合法财报被旧删除抹掉了")
+        entry = cache["fin_600519"]
+        self.assertEqual(entry["__data"], new)
+        self.assertNotEqual(entry["__data"], old)
+
+
+class TestT23IndustryPeDeleteVersusOtherKeyWrite(DeleteTransactionBase):
+    def test_industry_pe_delete_does_not_erase_other_key(self):
+        old = {"pe": 12.3, "pe_raw": 1230, "f9_scale": 100}
+        ts = time.time() - 60
+        _write_json(d._CACHE_FILE,
+                    {"industry_pe_600519": {"__data": old, "fetched_at": ts}})
+        expected = d._envelope.data_hash(old)
+        value = [{"name": "银行", "pe": 5.6}]
+        meta = {"source": "multiproc", "completeness": "unknown", "rows": 1,
+                "total": None, "asof": "", "asof_source": "unknown"}
+        res = self._run_pair(_slow_delete_industry_proc, (expected, ts),
+                             "sector_valuation", value, meta)
+        self.assertTrue(res["delete"]["ok"], res["delete"])
+        self.assertTrue(res["write"]["ok"], res["write"])
+        cache = self.read_file()
+        self.assertNotIn("industry_pe_600519", cache)
+        self.assertIn("sector_valuation", cache, "industry_pe 删除不得丢其它键的更新")
+        self.assertEqual(cache["sector_valuation"]["__data"], value)
+
+
+def _guarded_delete_proc(cache_file, result_path):
+    """T24：真实子进程里验证只读闩锁与未知版本保护。"""
+    import data_service as child
+    child._CACHE_FILE = cache_file
+    child._CACHE_LOCK_TIMEOUT = 5.0
+    child._IN_MEMORY_CACHE.clear()
+    child.clear_cache_readonly()
+    out = {}
+    # 1) 未知版本必须原样保留
+    unknown = {"__data": [{"a": 1}], "v": 3}
+    _write_json(cache_file, {"fin_600519": unknown})
+    try:
+        try:
+            child._drop_fin_file("600519",
+                                 expected_hash=child._fingerprint(unknown["__data"]),
+                                 expected_fetched_at=None)
+        except TypeError:
+            child._drop_fin_file("600519")
+        out["unknown_error"] = ""
+    except Exception as exc:
+        out["unknown_error"] = repr(exc)
+    out["unknown_after"] = _read_json(cache_file).get("fin_600519")
+    # 2) 只读状态不得删除
+    old = {"pe": 99.0}
+    _write_json(cache_file, {"industry_pe_600519": {"__data": old,
+                                                   "fetched_at": time.time() - 5}})
+    child._enter_cache_readonly("test_readonly")
+    try:
+        try:
+            child._drop_industry_pe_file("600519",
+                                         expected_hash=child._envelope.data_hash(old))
+        except TypeError:
+            child._drop_industry_pe_file("600519")
+        out["readonly_error"] = ""
+    except Exception as exc:
+        out["readonly_error"] = repr(exc)
+    out["readonly_enabled"] = child.cache_readonly_state()["enabled"]
+    out["readonly_after"] = _read_json(cache_file).get("industry_pe_600519")
+    out["readonly_stats"] = child.cache_write_stats()["readonly"]
+    _write_json(result_path, out)
+
+
+class TestT24ReadonlyAndUnknownVersion(MultiProcessBase):
+    def test_delete_cannot_bypass_readonly_or_remove_unknown_version(self):
+        result_path = os.path.join(self.tmp.name, "t24.json")
+        ctx = mp.get_context("fork")
+        p = ctx.Process(target=_guarded_delete_proc,
+                        args=(d._CACHE_FILE, result_path))
+        p.start()
+        p.join(30)
+        self.assertEqual(p.exitcode, 0)
+        out = _read_json(result_path)
+        self.assertEqual(out["unknown_error"], "")
+        self.assertEqual(out["unknown_after"], {"__data": [{"a": 1}], "v": 3},
+                         "未知版本条目不得被删除函数自动删除")
+        self.assertEqual(out["readonly_error"], "")
+        self.assertTrue(out["readonly_enabled"])
+        self.assertEqual(out["readonly_after"],
+                         {"__data": {"pe": 99.0},
+                          "fetched_at": out["readonly_after"]["fetched_at"]},
+                         "只读状态下删除函数不得写盘")
+        self.assertGreaterEqual(out["readonly_stats"], 1,
+                                "只读拒绝必须计入可观测统计")

@@ -196,6 +196,7 @@ def isolate_caches(testcase):
     testcase._patches = [
         mock.patch.object(ds, "_spawn_refresh", side_effect=sync_spawn),
         mock.patch.object(ds, "_load_cache", return_value={}),
+        mock.patch.object(ds, "_load_cache_strict", return_value={}),
         mock.patch.object(ds, "_save_cache", return_value=True),
         mock.patch.object(ds, "_cache_update", return_value=True),
         mock.patch.object(ds, "_market_status", return_value=("交易中", True)),
@@ -715,6 +716,7 @@ class _CacheHarness:
 
         self._patches = [
             mock.patch.object(ds, "_load_cache", side_effect=load),
+            mock.patch.object(ds, "_load_cache_strict", side_effect=load),
             mock.patch.object(ds, "_save_cache", side_effect=save),
             mock.patch.object(ds, "_cache_update", side_effect=update),
             mock.patch.object(ds, "_market_status",

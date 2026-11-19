@@ -753,3 +753,205 @@ class ConcurrencyGuard(MockGuardTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ==============================================================
+#  S3-7A r2 / P1-B：schema=1 元数据 is_mock=True、行数据没有 Mock 标记
+#
+#  r1 的 _sector_file_meta_mock() 已能识别“元数据声明 Mock”，但 _repair_mock()
+#  只用 _has_mock_rows(out) 检查返回的行；旧 v1 行没有 is_mock，Provider failed
+#  时 _cached_get 的 file_fallback 就把这份 Mock 文件当真实数据返回了。
+#  r2：Mock 触发原因一路带到恢复函数；元数据 Mock 触发的恢复禁止文件回退。
+# ==============================================================
+
+
+class LegacyMetaMockTestBase(MockGuardTestBase):
+    def seed_legacy(self, key="sector_flow", rows=None, meta_mock=True,
+                    fetched_at=None):
+        """写旧 v1 数据 + schema=1 镜像元数据（不经过 v2 写入路径）。"""
+        rows = real_rows() if rows is None else rows
+        ts = time.time() - 30 if fetched_at is None else fetched_at
+        meta = {
+            "schema": 1,
+            "cache_key": key,
+            "mode": "flow",
+            "source": "eastmoney_sector",
+            "fetch_status": "success",
+            "completeness": "complete",
+            "rows": len(rows) if isinstance(rows, list) else None,
+            "total": len(rows) if isinstance(rows, list) else None,
+            "missing_pages": [],
+            "missing": [],
+            "notes": [],
+            "duplicates": 0,
+            "fetched_at": ts,
+            "asof": "2026-11-17",
+            "asof_source": "provider",
+            "is_mock": bool(meta_mock),
+            "data_hash": d._fingerprint(rows),
+            "written_at": ts,
+        }
+        with open(d._CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump({key: {"__data": rows, "fetched_at": ts},
+                       d._META_NAMESPACE: {key: meta}}, f, ensure_ascii=False)
+        return rows, ts
+
+    def file_identity(self):
+        with open(d._CACHE_FILE, "rb") as f:
+            blob = f.read()
+        return hashlib.sha256(blob).hexdigest(), os.stat(d._CACHE_FILE).st_mtime_ns
+
+    def emit_evidence(self, label, out, trace, calls, before):
+        after = self.file_identity()
+        meta = d.data_meta("sector_flow", served_from=trace.get("served"),
+                           trace=trace, data=out)
+        rec = {
+            "case": label,
+            "returned_rows": (len(out) if isinstance(out, (list, dict))
+                              else (0 if out is None else 1)),
+            "served_from": trace.get("served"),
+            "fetch_status": meta["fetch_status"],
+            "provider_calls": calls,
+            "mock_rejected": bool(trace.get("mock_rejected")),
+            "file_sha256_before": before[0],
+            "file_sha256_after": after[0],
+            "file_unchanged": before == after,
+            "file_mtime_ns_before": before[1],
+            "file_mtime_ns_after": after[1],
+        }
+        print("EVIDENCE " + json.dumps(rec, ensure_ascii=False, sort_keys=True))
+        return rec
+
+
+class LegacyMetaMockRecovery(LegacyMetaMockTestBase):
+    def test_T25_meta_mock_rows_unmarked_provider_failed_returns_none(self):
+        self.seed_legacy(meta_mock=True)
+        before = self.file_identity()
+        with mock.patch.object(d, "_sector_provider_result",
+                               return_value=failed()) as p:
+            out, trace = self.call()
+        rec = self.emit_evidence("T25", out, trace, p.call_count, before)
+        self.assertIsNone(out, "元数据声明 Mock 的旧文件不得在恢复失败后返回")
+        self.assertEqual(p.call_count, 1)
+        self.assertTrue(trace.get("mock_rejected"))
+        self.assertEqual(rec["served_from"], "none")
+        self.assertEqual(rec["fetch_status"], "failed")
+        self.assertTrue(rec["file_unchanged"], "恢复失败不得改写旧 Mock 文件")
+
+    def test_T26_meta_mock_rows_unmarked_provider_empty_returns_none(self):
+        self.seed_legacy(meta_mock=True)
+        before = self.file_identity()
+        with mock.patch.object(d, "_sector_provider_result",
+                               return_value=empty()) as p:
+            out, trace = self.call()
+        rec = self.emit_evidence("T26", out, trace, p.call_count, before)
+        self.assertIsNone(out, "Provider empty 时同样不得返回元数据 Mock 的旧文件")
+        self.assertEqual(p.call_count, 1)
+        self.assertTrue(trace.get("mock_rejected"))
+        self.assertEqual(rec["served_from"], "none")
+        self.assertEqual(rec["fetch_status"], "empty")
+        self.assertTrue(rec["file_unchanged"])
+
+    def test_T28a_real_memory_within_ttl_wins_over_meta_mock_file(self):
+        self.seed_legacy(meta_mock=True)
+        real = real_rows()
+        self.put_trusted_memory("sector_flow", real, age=1)
+        before = self.file_identity()
+        with mock.patch.object(d, "_sector_provider_result",
+                               return_value=failed()) as p:
+            out, trace = self.call()
+        rec = self.emit_evidence("T28a", out, trace, p.call_count, before)
+        self.assertEqual(out, real)
+        self.assertEqual(p.call_count, 0)
+        self.assertEqual(rec["served_from"], "memory")
+        self.assertEqual(rec["fetch_status"], "not_attempted")
+        self.assertTrue(rec["file_unchanged"])
+
+    def test_T28b_expired_real_memory_stale_fallback_not_file_mock(self):
+        self.seed_legacy(meta_mock=True)
+        real = real_rows()
+        self.put_trusted_memory("sector_flow", real, age=3600)
+        before = self.file_identity()
+        with mock.patch.object(d, "_sector_provider_result",
+                               return_value=failed()) as p:
+            out, trace = self.call()
+        rec = self.emit_evidence("T28b", out, trace, p.call_count, before)
+        self.assertEqual(out, real, "过期真实内存可以 stale 降级，但不得返回旧 Mock")
+        self.assertEqual(p.call_count, 1)
+        self.assertEqual(rec["served_from"], "memory")
+        self.assertEqual(rec["fetch_status"], "failed")
+        self.assertTrue(trace.get("stale"))
+        self.assertTrue(rec["file_unchanged"])
+
+    def test_T29_meta_not_mock_cannot_override_row_mock(self):
+        self.seed_legacy(meta_mock=False, rows=mock_rows())
+        before = self.file_identity()
+        with mock.patch.object(d, "_sector_provider_result",
+                               return_value=failed()) as p:
+            out, trace = self.call()
+        rec = self.emit_evidence("T29", out, trace, p.call_count, before)
+        self.assertIsNone(out, "meta.is_mock=False 不得覆盖行内 is_mock=True")
+        self.assertEqual(p.call_count, 1)
+        self.assertTrue(trace.get("mock_rejected"))
+        self.assertEqual(rec["served_from"], "none")
+        self.assertTrue(rec["file_unchanged"])
+
+
+class LegacyMetaMockConcurrency(LegacyMetaMockTestBase):
+    def test_T27_meta_mock_eight_concurrent_single_provider(self):
+        self.seed_legacy(meta_mock=True)
+        before = self.file_identity()
+        n = 8
+        barrier = threading.Barrier(n)
+        started = threading.Event()
+        release = threading.Event()
+        results, errors = [], []
+
+        def provider(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            return failed()
+
+        def worker():
+            try:
+                barrier.wait(5)
+                trace = {}
+                out = d._sector_cached_get("sector_flow", "flow", 60, trace=trace)
+                results.append((out, trace))
+            except Exception as e:     # pragma: no cover - 失败时把异常带回主线程
+                errors.append(e)
+
+        with mock.patch.object(d, "_sector_provider_result",
+                               side_effect=provider) as p:
+            threads = [threading.Thread(target=worker) for _ in range(n)]
+            for t in threads:
+                t.start()
+            self.assertTrue(started.wait(5), "leader 未进入上游")
+            time.sleep(0.35)
+            release.set()
+            for t in threads:
+                t.join(5)
+            count = p.call_count
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 8)
+        self.assertEqual(count, 1, "8 并发只允许一个 leader 调用 Provider")
+        self.assertTrue(all(out is None for out, _ in results),
+                        "旧元数据 Mock 不得被任何 follower 返回")
+        leaders = [t for _, t in results if t.get("fetch_failed")]
+        self.assertEqual(len(leaders), 1)
+        for _, trace in results:
+            meta = d.data_meta("sector_flow", served_from=trace.get("served"),
+                               trace=trace, data=None)
+            if trace.get("fetch_failed"):
+                self.assertEqual(meta["fetch_status"], "failed")
+            else:
+                self.assertTrue(trace.get("fetch_not_attempted"))
+                self.assertEqual(meta["fetch_status"], "not_attempted")
+        print("EVIDENCE " + json.dumps({
+            "case": "T27", "provider_calls": count,
+            "returned_rows": sum(1 for out, _ in results if out is not None),
+            "leaders": len(leaders), "followers": len(results) - len(leaders),
+            "file_unchanged": before == self.file_identity(),
+        }, ensure_ascii=False, sort_keys=True))
+        self.assertTrue(before == self.file_identity(),
+                        "旧 Mock 文件在恢复失败后必须原样保留")

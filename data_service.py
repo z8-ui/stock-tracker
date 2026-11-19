@@ -342,6 +342,84 @@ def _cache_update_locked(cache_key, data, fetched_at, meta=None, drop_meta=False
     return ok
 
 
+def _cache_delete_key(cache_key, expected_hash=None, expected_fetched_at=None):
+    """删除单个缓存键的统一事务（S3-7A r2 / P1-A）。
+
+    删除也是"读-改-写"：必须和 `_cache_update()` 使用同一把跨进程文件锁，
+    否则旧快照会抹掉另一个进程刚写入的键（lost update），同键场景还会把
+    另一进程刚写入的合法数据一起删掉。
+
+    保护规则（缺一不可）：
+      1. 只读闩锁生效时拒绝删除；
+      2. `_CACHE_LOCK` + `_cache_file_lock()` 同时持有；
+      3. 锁内重新 `_load_cache_strict()`，绝不复用调用方锁外的快照；
+      4. 只删除与调用方验证过的那一份内容相同的条目（hash / fetched_at）；
+      5. 未知版本、损坏信封、无版本凭据的条目一律保留；
+      6. 数据条目与 schema=1 元数据镜像同一次落盘删除。
+
+    返回 True 仅表示"确实删除且写盘成功"；条目已被更新/不存在/被保护
+    都返回 False，调用方不得把未完成删除报告为成功。
+    """
+    if _cache_readonly_active():
+        _note_cache_write(False, "readonly:%s" % _CACHE_READ_ONLY["reason"], cache_key)
+        return False
+    if expected_hash is None and expected_fetched_at is None:
+        # 没有"本次验证过的版本"可比较：宁可保留，也不做无条件删除。
+        _note_cache_write(False, "delete_unverified", cache_key)
+        return False
+    try:
+        with _CACHE_LOCK:
+            with _cache_file_lock():
+                return _cache_delete_key_locked(cache_key, expected_hash,
+                                                expected_fetched_at)
+    except CacheLockTimeout:
+        _note_cache_write(False, "lock_timeout", cache_key)
+        return False
+    except CacheCorrupt as exc:
+        _enter_cache_readonly("corrupt_file", str(exc))
+        _note_cache_write(False, "readonly:corrupt_file", cache_key)
+        return False
+
+
+def _cache_delete_key_locked(cache_key, expected_hash=None, expected_fetched_at=None):
+    """删除事务临界区（线程锁 + flock 已由调用方持有）。"""
+    cache = _load_cache_strict()
+    raw = cache.get(cache_key)
+    if raw is None:
+        return False                      # 已被删除：没有东西可写，不重写整份文件
+    allowed, why = _envelope.may_overwrite(raw)
+    if not allowed:
+        # 未知版本 / 损坏信封：原样保留，绝不因为一次"清理"就自动删掉。
+        _note_cache_write(False, "unknown_version", cache_key)
+        return False
+    kind = _envelope.classify(raw)
+    if kind in ("v1", "v2"):
+        current_data, current_ts = raw.get("__data"), raw.get("fetched_at")
+    else:
+        current_data, current_ts = raw, None
+    if expected_hash is not None:
+        # 用与旧 `_fingerprint()` 一致的容错 hash：财报里的 inf/NaN 也要能淘汰。
+        if _fingerprint(current_data) != expected_hash:
+            return False                  # 另一进程已写入新数据：保留它
+    if expected_fetched_at is not None:
+        if current_ts is None:
+            return False
+        try:
+            if abs(float(current_ts) - float(expected_fetched_at)) > 1e-6:
+                return False
+        except (TypeError, ValueError):
+            return False
+    cache.pop(cache_key, None)
+    store = cache.get(_META_NAMESPACE)
+    if isinstance(store, dict):
+        store.pop(cache_key, None)
+        if not store:
+            cache.pop(_META_NAMESPACE, None)
+    ok = _save_cache(cache)
+    _note_cache_write(ok, "" if ok else "write_failed", cache_key)
+    return ok
+
+
 # ==============================================================
 #  旁路元数据（S3-3B）
 #
@@ -998,7 +1076,7 @@ def _has_valid_data(data):
 
 
 def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force=False,
-                trace=None, meta_fn=None):
+                trace=None, meta_fn=None, allow_file_fallback=True):
     """统一的缓存读写（SWR + single-flight + 数据标注注入）
 
     cache_key:    字符串标识
@@ -1012,6 +1090,10 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
                   调用方据此判断"这次是从哪拿到的"，不用靠调用前的缓存状态去猜。
     meta_fn:      可选 `fn(value, ts) -> dict`；写缓存时生成旁路元数据（S3-3B）。
                   只对需要三维度可验证的 key（板块）传，其它 key 不传即老行为。
+    allow_file_fallback:
+                  False 时任何路径都不得退回磁盘旧值（S3-7A r2 / P1-B）。
+                  仅用于"可信元数据已声明 Mock"的恢复：旧 v1 行没有 is_mock，
+                  file_fallback 会把 Mock 文件当真实数据返回。
 
     行为：
     - 交易时段：TTL 内命中内存直接返回；过期先返回旧数据并后台重建（SWR）；
@@ -1137,6 +1219,11 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
         if trace is not None and result.status == _envelope.READ_META_MISMATCH:
             trace["meta_untrusted"] = result.reason
         val, fetched_at = result.data, result.fetched_at
+        if trace is not None:
+            # S3-7A r2：记录**持久化的原始值**的内容指纹，供删除事务比对。
+            # 不能用注入 `_asof/_stale` 之后的副本 —— 那已经不是文件里的那一份。
+            trace["served_hash"] = _fingerprint(val)
+            trace["served_fetched_at"] = fetched_at
         if fetched_at:
             # 重启后把落盘的抓取时间补回内存，/api/ready 与前端时间戳才有依据
             _LAST_SUCCESS.setdefault(cache_key, fetched_at)
@@ -1170,6 +1257,12 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
                       "" if good else "返回空数据或未通过校验")
         return v
 
+    def _fallback_file():
+        """文件缓存兜底；`allow_file_fallback=False` 时一律视为没有旧值。"""
+        if not allow_file_fallback:
+            return None, None
+        return _file_cache()
+
     # 强制刷新：跳过所有缓存层，同步拉取并写回
     if force:
         _bump("miss")
@@ -1177,7 +1270,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
         if _ok(fresh):
             _mark("network", now)
             return _inject(_store(fresh), now)
-        cached, cver = _file_cache()
+        cached, cver = _fallback_file()
         if cached is not None:
             _mark("file_fallback", cver)   # 强制刷新失败 → 返回旧缓存，同样是降级
             return cached
@@ -1217,7 +1310,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
                 _bump("hit")
                 _mark("memory", mem["time"])   # 等别人构建完再读内存 = 内存命中，不是读文件
                 return _inject(mem["data"], mem["time"])
-            cached, cver = _file_cache()
+            cached, cver = _fallback_file()
             if cached is not None:
                 # 等到的是"别人没建成、只剩旧文件缓存"→ 这是降级，不是休市读盘
                 _mark("file_fallback", cver)
@@ -1231,7 +1324,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
                 _mark("network", now)
                 return _inject(_store(fresh), now)
             # 构建失败（含网络异常）→ 文件缓存兜底
-            cached, cver = _file_cache()
+            cached, cver = _fallback_file()
             if cached is not None:
                 _mark("file_fallback", cver)
                 return cached
@@ -1240,7 +1333,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
         except Exception:
             # 抓取抛异常（超时/连接失败）不能把整个请求打成 500：
             # 有旧缓存就返回旧缓存（带 _stale），没有就返回 None 让路由给"暂无数据"
-            cached, cver = _file_cache()
+            cached, cver = _fallback_file()
             if cached is not None:
                 _mark("file_fallback", cver)
             else:
@@ -1252,7 +1345,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
             _inflight_release(cache_key, evt)
 
     # 非交易时段：优先文件缓存（定格快照）
-    cached, cver = _file_cache()
+    cached, cver = _fallback_file()
     # 注意：缓存值可能是 list（板块资金流），list 没有 _stale 字段，不能直接 .get()
     if cached is not None and not (isinstance(cached, dict) and cached.get("_stale")):
         _bump("closed_served")
@@ -1542,18 +1635,29 @@ def _memory_verified_real(cache_key):
     return mem.get("verified_hash") == _fingerprint(value)
 
 
-def _sector_file_meta_mock(cache_key):
-    """只检查文件数据/可信元数据，供内存已验证真实时做局部判断。"""
+def _sector_file_mock_reason(cache_key):
+    """文件层为什么被判为 Mock："" / "rows"（行内标记）/ "meta"（可信元数据）。
+
+    r2：调用方必须保留触发原因。元数据声明 Mock、而行数据没有 `is_mock` 的
+    旧 v1 缓存，恢复失败时**不能**让 `_cached_get` 的 file_fallback 把旧文件
+    当真实数据返回 —— 只检查行级标记会漏掉这种情况。
+    """
     try:
         value, fetched_at = _cache_payload(cache_key)
     except Exception:
-        return False
+        return ""
     if _has_mock_rows(value):
-        return True
+        return "rows"
     record = _meta_record(cache_key)
     if isinstance(record, dict) and record.get("is_mock"):
-        return _meta_trust(record, value, fetched_at) == "ok"
-    return False
+        if _meta_trust(record, value, fetched_at) == "ok":
+            return "meta"
+    return ""
+
+
+def _sector_file_meta_mock(cache_key):
+    """只检查文件数据/可信元数据，供内存已验证真实时做局部判断。"""
+    return bool(_sector_file_mock_reason(cache_key))
 
 
 def _serve_verified_memory(cache_key, trace=None, stale=False, attempted_failed=False,
@@ -1586,19 +1690,29 @@ def _serve_verified_memory(cache_key, trace=None, stale=False, attempted_failed=
     return value
 
 
-def _sector_cache_looks_mock(cache_key):
+def _sector_cache_mock_reason(cache_key):
     """读时守卫：内存、文件数据、可信旁路元数据任一声明 Mock 即视为污染。
 
+    返回触发原因（"" = 未污染）：
+      memory_rows  内存条目自带行级 Mock
+      rows         文件行数据带 Mock 标记
+      meta         文件旁路元数据可信地声明 is_mock=True（行数据可能没有标记）
+
     例外：内存已持有“成功 Provider 写入且 hash 未被替换”的真实数据时，
-    文件里的旧 Mock 不能反过来屏蔽这份真实数据；此时返回 False，
+    文件里的旧 Mock 不能反过来屏蔽这份真实数据；此时返回 ""，
     由 _sector_cached_get 走 _serve_verified_memory，绝不再读文件 Mock。
     """
     mem = _IN_MEMORY_CACHE.get(cache_key)
     if isinstance(mem, dict) and _has_mock_rows(mem.get("data")):
-        return True
+        return "memory_rows"
     if _memory_verified_real(cache_key):
-        return False
-    return _sector_file_meta_mock(cache_key)
+        return ""
+    return _sector_file_mock_reason(cache_key)
+
+
+def _sector_cache_looks_mock(cache_key):
+    """兼容旧调用：只要任一层声明 Mock 就返回 True。"""
+    return bool(_sector_cache_mock_reason(cache_key))
 
 
 
@@ -1644,10 +1758,11 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
                 trace["fetch_not_attempted"] = True
         return out
 
-    def _force_refresh():
+    def _force_refresh(allow_file_fallback=True):
         return _finish(_cached_get(cache_key, _fetch, validate_fn=_validate_sectors,
                                    source="eastmoney_sector", ttl=ttl, force=True,
-                                   trace=trace, meta_fn=_meta))
+                                   trace=trace, meta_fn=_meta,
+                                   allow_file_fallback=allow_file_fallback))
 
     def _reject_mock():
         if trace is not None:
@@ -1659,12 +1774,18 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
                 trace["fetch_not_attempted"] = True
         return None
 
-    def _repair_mock(allow_stale_fallback=False):
+    def _repair_mock(allow_stale_fallback=False, trigger=""):
         """返回真实数据或 None；同一 key 同时最多一个 leader 打上游。
 
         allow_stale_fallback：过期已验证内存场景。失败/冷却时返回旧真实内存
         （trace.stale=True），而不是返回 None，也绝不返回旧文件 Mock。
+
+        trigger（S3-7A r2）：Mock 触发原因。`meta`/`rows` 说明**文件层本身**
+        已被判定为 Mock；本次恢复必须全程拒绝文件回退。否则旧 v1 行没有
+        `is_mock` 标记时，`_cached_get(force=True)` 的 file_fallback 会把这份
+        Mock 文件当成真实数据返回（GPT 复现的 P1-B）。
         """
+        reject_file = trigger in ("meta", "rows")
         leader = False
         evt = None
         with _MOCK_REPAIR_LOCK:
@@ -1692,7 +1813,7 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
             return _reject_mock()
         try:
             try:
-                out = _force_refresh()
+                out = _force_refresh(allow_file_fallback=not reject_file)
             except Exception:
                 out = None          # 恢复失败只拒绝本批，不让异常穿透成 500
             if out is None or _has_mock_rows(out):
@@ -1715,7 +1836,8 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
                 _MOCK_REPAIR_INFLIGHT.pop(cache_key, None)
                 evt.set()
 
-    if _memory_verified_real(cache_key) and _sector_file_meta_mock(cache_key):
+    file_mock_reason = _sector_file_mock_reason(cache_key)
+    if _memory_verified_real(cache_key) and file_mock_reason:
         # 合法真实内存优先于旧文件 Mock；但仍必须遵守缓存 TTL。
         mem = _IN_MEMORY_CACHE[cache_key]
         ttl_eff = ttl or _IN_MEMORY_TTL
@@ -1727,10 +1849,11 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
             return _serve_verified_memory(cache_key, trace, stale=not fresh)
         # 交易中且过期：进入受控刷新，单键只允许一个 leader 打上游；
         # 失败/冷却时返回旧真实内存并标 stale，绝不返回旧 Mock。
-        return _repair_mock(allow_stale_fallback=True)
+        return _repair_mock(allow_stale_fallback=True, trigger=file_mock_reason)
 
-    if _sector_cache_looks_mock(cache_key):
-        return _repair_mock()
+    mock_reason = _sector_cache_mock_reason(cache_key)
+    if mock_reason:
+        return _repair_mock(trigger=mock_reason)
 
     if _needs_legacy_migration(cache_key):
         _LEGACY_MIGRATION_AT[cache_key] = time.time()
@@ -1739,7 +1862,7 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
                                       source="eastmoney_sector", ttl=ttl, force=True,
                                       trace=trace, meta_fn=_meta))
             if out is not None and _has_mock_rows(out):
-                return _repair_mock()
+                return _repair_mock(trigger="rows")
             return out
         except Exception:
             # 一次性安全刷新失败：继续走正常路径（有旧缓存就返回旧缓存）
@@ -1751,7 +1874,7 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
                               source="eastmoney_sector", ttl=ttl,
                               trace=trace, meta_fn=_meta))
     if out is not None and _has_mock_rows(out):
-        return _repair_mock()
+        return _repair_mock(trigger="rows")
     return out
 
 
@@ -2107,21 +2230,15 @@ def _drop_fin_memory(stock_code):
     return had
 
 
-def _drop_fin_file(stock_code):
-    """只淘汰 _data_cache.json 里的 fin_{code}（及其旁路元数据）。内存不动。"""
-    key = f"fin_{stock_code}"
-    with _CACHE_LOCK:
-        cache = _load_cache()
-        if key not in cache:
-            return False
-        cache.pop(key, None)
-        meta_store = cache.get(_META_NAMESPACE)
-        if isinstance(meta_store, dict):
-            meta_store.pop(key, None)
-            if not meta_store:
-                cache.pop(_META_NAMESPACE, None)
-        _save_cache(cache)
-    return True
+def _drop_fin_file(stock_code, expected_hash=None, expected_fetched_at=None):
+    """只淘汰 _data_cache.json 里的 fin_{code}（及其旁路元数据）。内存不动。
+
+    S3-7A r2：删除必须走 `_cache_delete_key()` 统一事务 —— 线程锁 + flock、
+    锁内重新加载、只删除与调用方验证过的那一份相同的条目。另一进程已经写入
+    的新财报（hash/时间不同）必须保留。返回是否真的删除并写盘成功。
+    """
+    return _cache_delete_key(f"fin_{stock_code}", expected_hash,
+                             expected_fetched_at)
 
 
 def _fin_memory_snapshot(stock_code):
@@ -2318,6 +2435,10 @@ def _fin_get_with_cache(stock_code, refresh, trace):
         finally:
             _FIN_TRACE_LOCAL.trace = prev
         trace["served"] = sub.get("served")
+        if "served_hash" in sub:
+            trace["served_hash"] = sub.get("served_hash")
+        if "served_fetched_at" in sub:
+            trace["served_fetched_at"] = sub.get("served_fetched_at")
         return value
 
     if _fin_memory_invalid(stock_code):
@@ -2332,7 +2453,8 @@ def _fin_get_with_cache(stock_code, refresh, trace):
         if served in ("memory", "stale"):
             _drop_fin_memory(stock_code)
         else:
-            _drop_fin_file(stock_code)
+            _drop_fin_file(stock_code, trace.get("served_hash"),
+                           trace.get("served_fetched_at"))
         trace["cache_rejected"] = True
         trace["cache_reason"] = f"缓存中的财报含 NaN/Infinity（来源 {served}），已淘汰该层"
         if served == "file_fallback":
@@ -2508,17 +2630,19 @@ def _drop_industry_pe_memory(stock_code):
     _LAST_SUCCESS.pop(key, None)
 
 
-def _drop_industry_pe_file(stock_code):
-    """只淘汰 _data_cache.json 里的 industry_pe_{code}，不碰内存、不碰别的 key。"""
-    key = f"industry_pe_{stock_code}"
+def _drop_industry_pe_file(stock_code, expected_hash=None, expected_fetched_at=None):
+    """只淘汰 _data_cache.json 里的 industry_pe_{code}，不碰内存、不碰别的 key。
+
+    S3-7A r2：与 fin/`_cache_update` 共用 `_cache_delete_key()` 事务；
+    其它键的并发更新不得被旧快照抹掉，同键新值不得被旧删除误删。
+    """
     try:
-        with _CACHE_LOCK:
-            cache = _load_cache()
-            if isinstance(cache, dict) and key in cache:
-                cache.pop(key, None)
-                _save_cache(cache)
+        return _cache_delete_key(f"industry_pe_{stock_code}", expected_hash,
+                                 expected_fetched_at)
     except Exception:
-        pass
+        # 与旧行为一致：清理失败不能把估值请求打成 500；但绝不报告成功。
+        _note_cache_write(False, "write_failed", f"industry_pe_{stock_code}")
+        return False
 
 
 def _industry_pe_memory_snapshot(stock_code):
@@ -2747,7 +2871,8 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
             _drop_industry_pe_memory(stock_code)
             layer = "memory"
         elif served in ("file", "file_fallback"):
-            _drop_industry_pe_file(stock_code)
+            _drop_industry_pe_file(stock_code, cache_trace.get("served_hash"),
+                                   cache_trace.get("served_fetched_at"))
             layer = "file"
         else:
             layer = "network" if served == "network" else "none"
