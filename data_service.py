@@ -1690,6 +1690,18 @@ def _serve_verified_memory(cache_key, trace=None, stale=False, attempted_failed=
     return value
 
 
+def _sector_memory_mock_reason(cache_key):
+    """内存层 Mock 判定（只看内存，不替文件层做决定）。
+
+    r3：memory 与 file 必须分开判定。内存有行级 Mock 不等于文件层也是 Mock；
+    文件回退必须服从文件层自己的检查结果。
+    """
+    mem = _IN_MEMORY_CACHE.get(cache_key)
+    if isinstance(mem, dict) and _has_mock_rows(mem.get("data")):
+        return "memory_rows"
+    return ""
+
+
 def _sector_cache_mock_reason(cache_key):
     """读时守卫：内存、文件数据、可信旁路元数据任一声明 Mock 即视为污染。
 
@@ -1701,10 +1713,13 @@ def _sector_cache_mock_reason(cache_key):
     例外：内存已持有“成功 Provider 写入且 hash 未被替换”的真实数据时，
     文件里的旧 Mock 不能反过来屏蔽这份真实数据；此时返回 ""，
     由 _sector_cached_get 走 _serve_verified_memory，绝不再读文件 Mock。
+
+    注意（r3）：本函数只用于“是否需要进入恢复”。**文件是否允许回退**必须
+    另读 `_sector_file_mock_reason()`，不能拿这里的返回值当文件层状态。
     """
-    mem = _IN_MEMORY_CACHE.get(cache_key)
-    if isinstance(mem, dict) and _has_mock_rows(mem.get("data")):
-        return "memory_rows"
+    memory_reason = _sector_memory_mock_reason(cache_key)
+    if memory_reason:
+        return memory_reason
     if _memory_verified_real(cache_key):
         return ""
     return _sector_file_mock_reason(cache_key)
@@ -1774,18 +1789,20 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
                 trace["fetch_not_attempted"] = True
         return None
 
-    def _repair_mock(allow_stale_fallback=False, trigger=""):
+    def _repair_mock(allow_stale_fallback=False, trigger="", file_mock_reason=""):
         """返回真实数据或 None；同一 key 同时最多一个 leader 打上游。
 
         allow_stale_fallback：过期已验证内存场景。失败/冷却时返回旧真实内存
         （trace.stale=True），而不是返回 None，也绝不返回旧文件 Mock。
 
-        trigger（S3-7A r2）：Mock 触发原因。`meta`/`rows` 说明**文件层本身**
-        已被判定为 Mock；本次恢复必须全程拒绝文件回退。否则旧 v1 行没有
-        `is_mock` 标记时，`_cached_get(force=True)` 的 file_fallback 会把这份
-        Mock 文件当成真实数据返回（GPT 复现的 P1-B）。
+        trigger：本次进入恢复的触发原因，仅用于诊断。
+
+        file_mock_reason（r3）：文件层**独立**判定结果（"" / "rows" / "meta"）。
+        文件回退只服从它：`meta`/`rows` 表示文件层本身是 Mock，本次恢复必须
+        `allow_file_fallback=False`；只有内存 Mock 时它仍为 ""，合法真实文件
+        可以按原有规则安全降级。不得再用 `trigger` 代替文件层状态。
         """
-        reject_file = trigger in ("meta", "rows")
+        reject_file = file_mock_reason in ("meta", "rows")
         leader = False
         evt = None
         with _MOCK_REPAIR_LOCK:
@@ -1849,11 +1866,13 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
             return _serve_verified_memory(cache_key, trace, stale=not fresh)
         # 交易中且过期：进入受控刷新，单键只允许一个 leader 打上游；
         # 失败/冷却时返回旧真实内存并标 stale，绝不返回旧 Mock。
-        return _repair_mock(allow_stale_fallback=True, trigger=file_mock_reason)
+        return _repair_mock(allow_stale_fallback=True, trigger=file_mock_reason,
+                            file_mock_reason=file_mock_reason)
 
-    mock_reason = _sector_cache_mock_reason(cache_key)
-    if mock_reason:
-        return _repair_mock(trigger=mock_reason)
+    memory_mock_reason = _sector_memory_mock_reason(cache_key)
+    if memory_mock_reason or file_mock_reason:
+        return _repair_mock(trigger=memory_mock_reason or file_mock_reason,
+                            file_mock_reason=file_mock_reason)
 
     if _needs_legacy_migration(cache_key):
         _LEGACY_MIGRATION_AT[cache_key] = time.time()
@@ -1862,7 +1881,7 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
                                       source="eastmoney_sector", ttl=ttl, force=True,
                                       trace=trace, meta_fn=_meta))
             if out is not None and _has_mock_rows(out):
-                return _repair_mock(trigger="rows")
+                return _repair_mock(trigger="rows", file_mock_reason="rows")
             return out
         except Exception:
             # 一次性安全刷新失败：继续走正常路径（有旧缓存就返回旧缓存）
@@ -1874,7 +1893,7 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
                               source="eastmoney_sector", ttl=ttl,
                               trace=trace, meta_fn=_meta))
     if out is not None and _has_mock_rows(out):
-        return _repair_mock(trigger="rows")
+        return _repair_mock(trigger="rows", file_mock_reason="rows")
     return out
 
 

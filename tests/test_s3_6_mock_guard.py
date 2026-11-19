@@ -955,3 +955,133 @@ class LegacyMetaMockConcurrency(LegacyMetaMockTestBase):
         }, ensure_ascii=False, sort_keys=True))
         self.assertTrue(before == self.file_identity(),
                         "旧 Mock 文件在恢复失败后必须原样保留")
+
+    def test_T30_memory_mock_plus_file_meta_mock_provider_failed(self):
+        """r3：内存行级 Mock 不能掩盖文件层可信元数据 Mock。"""
+        self.put_memory("sector_flow", mock_rows(), age=1)
+        self.seed_legacy(meta_mock=True)
+        before = self.file_identity()
+        with mock.patch.object(d, "_sector_provider_result",
+                               return_value=failed()) as p:
+            out, trace = self.call()
+        rec = self.emit_evidence("T30", out, trace, p.call_count, before)
+        self.assertIsNone(out, "内存 Mock + 文件元数据 Mock 时不得返回旧文件")
+        self.assertEqual(p.call_count, 1)
+        self.assertTrue(trace.get("mock_rejected"))
+        self.assertEqual(rec["served_from"], "none")
+        self.assertEqual(rec["fetch_status"], "failed")
+        self.assertFalse(trace.get("fetch_not_attempted"))
+        self.assertTrue(rec["file_unchanged"])
+
+    def test_T31_memory_mock_plus_file_meta_mock_provider_empty(self):
+        self.put_memory("sector_flow", mock_rows(), age=1)
+        self.seed_legacy(meta_mock=True)
+        before = self.file_identity()
+        with mock.patch.object(d, "_sector_provider_result",
+                               return_value=empty()) as p:
+            out, trace = self.call()
+        rec = self.emit_evidence("T31", out, trace, p.call_count, before)
+        self.assertIsNone(out)
+        self.assertEqual(p.call_count, 1)
+        self.assertTrue(trace.get("mock_rejected"))
+        self.assertEqual(rec["served_from"], "none")
+        self.assertEqual(rec["fetch_status"], "empty")
+        self.assertTrue(rec["file_unchanged"])
+
+    def test_T33_memory_mock_with_legitimate_file_still_falls_back(self):
+        """r3 R3：只有内存 Mock 时，合法真实文件缓存仍可安全降级。"""
+        real = real_rows()
+        self.put_memory("sector_flow", mock_rows(), age=1)
+        self.seed_legacy(meta_mock=False, rows=real)
+        before = self.file_identity()
+        with mock.patch.object(d, "_sector_provider_result",
+                               return_value=failed()) as p:
+            out, trace = self.call()
+        rec = self.emit_evidence("T33", out, trace, p.call_count, before)
+        self.assertEqual(out, real, "合法文件缓存不得因内存 Mock 被误拒")
+        self.assertEqual(p.call_count, 1)
+        self.assertFalse(trace.get("mock_rejected"))
+        self.assertEqual(rec["served_from"], "file_fallback")
+        self.assertEqual(rec["fetch_status"], "failed")
+        self.assertTrue(rec["file_unchanged"])
+
+    def test_T34_memory_and_file_mock_then_provider_recovers(self):
+        self.put_memory("sector_flow", mock_rows(), age=1)
+        self.seed_legacy(meta_mock=True)
+        before = self.file_identity()
+        with mock.patch.object(d, "_sector_provider_result",
+                               return_value=success()) as p:
+            first, t1 = self.call()
+            second, t2 = self.call()
+        rec = self.emit_evidence("T34", first, t1, p.call_count, before)
+        self.assertEqual(first, real_rows())
+        self.assertEqual(second, real_rows())
+        self.assertEqual(p.call_count, 1, "成功恢复只允许一个 leader")
+        self.assertEqual(rec["served_from"], "network")
+        self.assertEqual(rec["fetch_status"], "success")
+        self.assertEqual(t2.get("served"), "memory")
+        self.assertFalse(t2.get("mock_rejected"))
+        self.assertNotEqual(before, self.file_identity(),
+                            "成功恢复必须写入新的真实 v2 数据")
+        entry = None
+        with open(d._CACHE_FILE, encoding="utf-8") as f:
+            entry = json.load(f)["sector_flow"]
+        self.assertEqual(entry["v"], 2)
+        self.assertFalse(entry["meta"]["is_mock"])
+
+    def test_T32_memory_and_file_meta_mock_eight_concurrent(self):
+        self.put_memory("sector_flow", mock_rows(), age=1)
+        self.seed_legacy(meta_mock=True)
+        before = self.file_identity()
+        n = 8
+        barrier = threading.Barrier(n)
+        started = threading.Event()
+        release = threading.Event()
+        results, errors = [], []
+
+        def provider(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            return failed()
+
+        def worker():
+            try:
+                barrier.wait(5)
+                trace = {}
+                out = d._sector_cached_get("sector_flow", "flow", 60, trace=trace)
+                results.append((out, trace))
+            except Exception as e:     # pragma: no cover
+                errors.append(e)
+
+        with mock.patch.object(d, "_sector_provider_result",
+                               side_effect=provider) as p:
+            threads = [threading.Thread(target=worker) for _ in range(n)]
+            for t in threads:
+                t.start()
+            self.assertTrue(started.wait(5), "leader 未进入上游")
+            time.sleep(0.35)
+            release.set()
+            for t in threads:
+                t.join(5)
+            count = p.call_count
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 8)
+        self.assertEqual(count, 1, "8 并发只允许一个 leader 调用 Provider")
+        self.assertTrue(all(out is None for out, _ in results),
+                        "内存与文件同时 Mock 时不得有请求返回旧文件")
+        leaders = [t for _, t in results if t.get("fetch_failed")]
+        followers = [t for _, t in results if not t.get("fetch_failed")]
+        self.assertEqual(len(leaders), 1)
+        self.assertEqual(len(followers), 7)
+        for t in followers:
+            self.assertTrue(t.get("fetch_not_attempted"))
+            self.assertFalse(t.get("fetch_failed"))
+        for _, t in results:
+            self.assertTrue(t.get("mock_rejected"))
+        print("EVIDENCE " + json.dumps({
+            "case": "T32", "provider_calls": count,
+            "returned_rows": sum(1 for out, _ in results if out is not None),
+            "leaders": len(leaders), "followers": len(followers),
+            "file_unchanged": before == self.file_identity(),
+        }, ensure_ascii=False, sort_keys=True))
+        self.assertTrue(before == self.file_identity())
