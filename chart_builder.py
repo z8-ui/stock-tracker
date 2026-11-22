@@ -31,6 +31,11 @@ def _market_flow_scope_label(flow_data):
     return "指定指数资金合计"
 
 
+def _date8(value):
+    raw = str(value or "").strip()
+    return raw if len(raw) == 8 and raw.isascii() and raw.isdigit() else ""
+
+
 def build_market_flow_chart(flow_data):
     """
     指定指数资金合计 → 饼图 + 柱状图的数据
@@ -45,11 +50,20 @@ def build_market_flow_chart(flow_data):
         {"name": "中单", "value": flow_data.get("middle_order")},
         {"name": "小单", "value": flow_data.get("small_order")},
     ]
-    # 交易日：来自 get_market_flow() 解析的腾讯行情（原样 8 位，如 20261106）。
-    # 以前只拼进 title，前端读 data.date 永远 undefined；这里原样透出，不生成任何日期。
-    trade_date = flow_data.get("date") or ""
+    # `date` 是腾讯报价日期（旧字段，保留兼容）；资金自己的业务日期是 flow_asof。
+    # 东财没有可信日期时，标题只能写"报价日"，不能把它冒充成资金交易日。
+    quote_date = _date8(flow_data.get("date"))
+    fund_date = _date8(flow_data.get("flow_asof"))
     scope_label = _market_flow_scope_label(flow_data)
-    title = f"{scope_label}（{trade_date}）" if trade_date else scope_label
+    if fund_date:
+        title = f"{scope_label}（{fund_date}）"
+        date_source = "eastmoney_flow"
+    elif quote_date:
+        title = f"{scope_label}（报价日 {quote_date}）"
+        date_source = "tencent_quote"
+    else:
+        title = scope_label
+        date_source = "unknown"
     return {
         "title": title,
         # 口径：不是"全市资金"，只覆盖配置的指数；缺失时如实写部分合计。
@@ -58,7 +72,10 @@ def build_market_flow_chart(flow_data):
         "configured_index_coverage": flow_data.get("configured_index_coverage") or "unknown",
         "full_market_coverage": "unknown",
         "missing_indices": list(flow_data.get("missing_indices") or []),
-        "date": trade_date,
+        "date": quote_date,
+        "quote_date": quote_date,
+        "flow_asof": fund_date or "unknown",
+        "date_source": date_source,
         "main_force": flow_data.get("main_force", 0),
         "index_name": flow_data.get("index_name", "上证指数"),
         "index_price": flow_data.get("index_price", 0),

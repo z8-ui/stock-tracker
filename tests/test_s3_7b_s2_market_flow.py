@@ -509,7 +509,10 @@ class ChartContract(unittest.TestCase):
         chart = chart_builder.build_market_flow_chart(
             v1_market_data(configured_indices=[], configured_names=[],
                            configured_index_coverage="unknown"))
-        self.assertEqual(chart["title"], "指定指数资金合计（20261106）")
+        # 旧 v1 只有腾讯报价日期，没有资金 asof：标题必须标明"报价日"
+        self.assertEqual(chart["title"], "指定指数资金合计（报价日 20261106）")
+        self.assertEqual(chart["date_source"], "tencent_quote")
+        self.assertEqual(chart["flow_asof"], "unknown")
         self.assertEqual(chart["total_scope"], "configured_indices")
         self.assertEqual(chart["full_market_coverage"], "unknown")
 

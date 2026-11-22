@@ -725,6 +725,10 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
         out["fetch_status"] = "not_attempted"
     if trace.get("stale") and served_data is not None:
         out["freshness"] = "stale"
+    # r2 P1-B：r1 写下的 v2 条目把腾讯报价日期标成 asof_source=derived。
+    # 资金数据没有这个业务日期，读到旧条目时也必须报 unknown，不能继续借用。
+    if cache_key == "market_flow" and record.get("asof_source") == "derived":
+        out["asof"] = "unknown"
     return out
 
 
@@ -1080,12 +1084,28 @@ def _has_valid_data(data):
         return False
     if "main_force" in data:
         if data.get("_flow_available") is True:
+            # P1-A：即使源明确返回过资金记录，所有金额也必须是有限实数。
+            # 旧缓存若含 NaN/Infinity，不能因为它带 _flow_available 就放行。
+            core = ("main_force", "super_large", "large_order")
+            for field in core:
+                value = data.get(field)
+                if (isinstance(value, bool) or not isinstance(value, (int, float))
+                        or not math.isfinite(float(value))):
+                    return False
+            for field in ("middle_order", "small_order"):
+                value = data.get(field)
+                if value is None:
+                    continue
+                if (isinstance(value, bool) or not isinstance(value, (int, float))
+                        or not math.isfinite(float(value))):
+                    return False
             return True
         flow_fields = ["main_force", "super_large", "large_order",
                        "middle_order", "small_order"]
         vals = [data.get(f) for f in flow_fields
                 if isinstance(data.get(f), (int, float))
-                and not isinstance(data.get(f), bool)]
+                and not isinstance(data.get(f), bool)
+                and math.isfinite(float(data.get(f)))]
         return any(abs(v) > 0.01 for v in vals)
     return True
 
@@ -1423,13 +1443,26 @@ def _provider_status(result):
     return status if status in ("success", "partial", "empty", "failed", "stale") else "failed"
 
 
+def _asof_or_unknown(value):
+    """业务日期只接受源明确给出的 8 位日期；否则 unknown，绝不拿 now() 顶替。"""
+    raw = str(value or "").strip()
+    if len(raw) == 8 and raw.isascii() and raw.isdigit():
+        return raw
+    if (len(raw) == 10 and raw[4] == "-" and raw[7] == "-"
+            and raw.replace("-", "").isascii() and raw.replace("-", "").isdigit()):
+        return raw.replace("-", "")
+    return "unknown"
+
+
 def _market_flow_meta(value, fetched_at):
     """market_flow 的 v2 元数据：只描述**这份数据本身**，不写请求状态。
 
     * rows = 实际可用的指数条数；total = 配置的指数个数；
     * completeness：两个指定指数都可用且中/小单齐全才是 complete；
     * missing：缺失指数以 `index:<code>` 记；
-    * asof 来自腾讯快照的交易日 → asof_source=derived（东财 ulist 没有时间戳）；
+    * asof 只来自 `flow_asof`（东方财富资金数据自己的业务日期）；
+      东财 ulist 没有时间戳 → unknown。**绝不**借用腾讯报价日期；
+    * asof_source：provider / unknown，如实反映上面的来源；
     * fetch_status 固定 not_attempted —— 持久化条目不代表任何一次请求。
     """
     indices = value.get("indices") or []
@@ -1442,7 +1475,7 @@ def _market_flow_meta(value, fetched_at):
         item = "index:%s:amount" % code
         if item not in missing:
             missing.append(item)
-    date = str(value.get("date") or "").strip()
+    asof = _asof_or_unknown(value.get("flow_asof"))
     meta = {
         "schema": _META_SCHEMA,
         "cache_key": "market_flow",
@@ -1454,8 +1487,8 @@ def _market_flow_meta(value, fetched_at):
         "missing": missing,
         "notes": [],
         "duplicates": int(value.get("duplicates") or 0),
-        "asof": date,
-        "asof_source": "derived" if date else "unknown",
+        "asof": asof,
+        "asof_source": "provider" if asof != "unknown" else "unknown",
         "is_mock": False,
     }
     return meta
@@ -1498,6 +1531,11 @@ def get_market_flow(trace=None):
             except (TypeError, ValueError):
                 name, price, change = index_name, None, None
                 quote_status = "empty"
+            # P1-A 防御：报价也必须是有限数，NaN/Infinity 不能进 JSON。
+            if price is not None and not math.isfinite(price):
+                price = None
+            if change is not None and not math.isfinite(change):
+                change = None
             # 价格 <= 0（停牌/空字段）不是可用报价：保留 None，绝不写 0。
             if price is None or price <= 0:
                 index_price = None
@@ -1506,7 +1544,8 @@ def get_market_flow(trace=None):
             else:
                 index_name, index_price, index_change = name, price, change
                 if len(parts) > 30 and parts[30]:
-                    date = str(parts[30])[:8]
+                    raw_date = _asof_or_unknown(str(parts[30])[:8])
+                    date = "" if raw_date == "unknown" else raw_date
         elif quote_status == "success":
             quote_status = "empty"
 
@@ -1527,8 +1566,24 @@ def get_market_flow(trace=None):
         attempt.update(flow=flow_status, quote=quote_status,
                        flow_usable=True, quote_usable=index_price is not None)
 
+        flow_asof = _asof_or_unknown(getattr(flow_res, "asof", ""))
+
         def _num(v):
-            return round(v, 2) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+            """金额必须是有限实数；NaN/Infinity/bool 一律 None，绝不进 JSON。"""
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return None
+            number = float(v)
+            if not math.isfinite(number):
+                return None
+            return round(number, 2)
+
+        main_force = _num(total.get("main_force"))
+        super_large = _num(total.get("super_large"))
+        large_order = _num(total.get("large_order"))
+        if main_force is None or super_large is None or large_order is None:
+            # 兜底：Provider 已拒绝非法金额；这里再确认一次，绝不返回 NaN/Infinity。
+            attempt.update(flow_usable=False)
+            return None
 
         return {
             # 字段口径版本：2 = 中单/小单取 f78/f84、金额一律 元→亿。
@@ -1536,12 +1591,16 @@ def get_market_flow(trace=None):
             "_flow_fields_v": 2,
             "_flow_available": True,
             "_flow_partial": bool(flow_data.get("partial")),
-            "main_force": _num(total.get("main_force")),
-            "super_large": _num(total.get("super_large")),
-            "large_order": _num(total.get("large_order")),
+            "main_force": main_force,
+            "super_large": super_large,
+            "large_order": large_order,
             "middle_order": _num(total.get("middle_order")),
             "small_order": _num(total.get("small_order")),
+            # 旧字段：腾讯报价日期。保留兼容，但不能当作资金业务日期。
             "date": date,
+            "date_source": "tencent_quote" if date else "unknown",
+            # 资金数据自己的业务日期：东财没给就是 unknown（P1-B）。
+            "flow_asof": flow_asof,
             "index_name": index_name,
             "index_price": index_price,
             "index_change": index_change,
@@ -1565,6 +1624,12 @@ def get_market_flow(trace=None):
     if isinstance(out, dict) and out.get("_flow_fields_v") != 2:
         out = _cached_get(key, _fetch, validate_fn=_has_valid_data,
                           trace=trace, meta_fn=_market_flow_meta, force=True)
+    # P1-A：文件回退路径不经过 validate_fn；旧缓存里的 NaN/Infinity 不能借此
+    # 绕过有限性校验。这里对最终结果再验一次，无效就当没有数据。
+    if isinstance(out, dict) and not _has_valid_data(out):
+        if trace is not None:
+            trace["cache_rejected"] = "invalid_fallback"
+        out = None
 
     # ---- 请求级 Provider 状态（绝不落盘）----
     served = (trace or {}).get("served") or "none"

@@ -262,6 +262,8 @@ class EastMoneyFlowProvider(Provider):
                 missing.append(code)
                 continue
             try:
+                # P1-A：yuan_to_yi 是唯一金额闸门，拒绝 NaN/Infinity/bool；
+                # 任一关键金额非法 → 该指数不参与合计（missing_amounts）。
                 main = yuan_to_yi(item.get("f62"))
                 super_large = yuan_to_yi(item.get("f66"))
                 large = yuan_to_yi(item.get("f72"))
