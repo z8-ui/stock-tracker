@@ -1068,6 +1068,51 @@ def yuan_to_yi(value):
     return round(float(value) / 100_000_000, 2)
 
 
+def _finite_number(value):
+    """有限实数（bool 不算数值）。None 由调用方按字段规则单独处理。"""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(float(value)))
+
+
+def _flow_payload_numbers_valid(data):
+    """market_flow 实际输出到业务/图表的数值必须全部有限。
+
+    P1-r3：旧 v1 缓存的顶层金额合法、但 `indices[*]` 或 `index_price/
+    index_change` 里含 NaN/Infinity 时，`_has_valid_data()` 以前会放行。
+    这里覆盖：
+      - 顶层主力/超大/大单（必须有）；
+      - 顶层中单/小单（允许 None，不允许非有限）；
+      - index_price / index_change（允许 None，不允许非有限）；
+      - indices[*] 的上述金额字段（中/小单允许 None）。
+    """
+    for field in ("main_force", "super_large", "large_order"):
+        if not _finite_number(data.get(field)):
+            return False
+    for field in ("middle_order", "small_order"):
+        value = data.get(field)
+        if value is not None and not _finite_number(value):
+            return False
+    for field in ("index_price", "index_change"):
+        value = data.get(field)
+        if value is not None and not _finite_number(value):
+            return False
+    rows = data.get("indices")
+    if rows is not None:
+        if not isinstance(rows, list):
+            return False
+        for row in rows:
+            if not isinstance(row, dict):
+                return False
+            for field in ("main_force", "super_large", "large_order"):
+                if not _finite_number(row.get(field)):
+                    return False
+            for field in ("middle_order", "small_order"):
+                value = row.get(field)
+                if value is not None and not _finite_number(value):
+                    return False
+    return True
+
+
 def _has_valid_data(data):
     """检查市场资金 dict 是否包含**真实的资金记录**（不是全零/全空）。
 
@@ -1076,6 +1121,9 @@ def _has_valid_data(data):
     成功拿到的资金数据变成"没有数据"；反过来，资金源失败时上游返回 None，
     也不会因为报价存在就凭空组装出 0 亿资金合计。
 
+    S2-r3 P1：所有实际输出到业务/图表的数值（含嵌套 indices、index_price、
+    index_change）都必须有限；非有限旧缓存一律拒绝，允许受控刷新。
+
     判据：
       - 源明确返回过资金记录（`_flow_available is True`）→ 全 0 也是真实数据；
       - 旧缓存没有该标记 → 退回"至少一项非零"的保守判断，避免把空结果当行情。
@@ -1083,22 +1131,9 @@ def _has_valid_data(data):
     if not data:
         return False
     if "main_force" in data:
+        if not _flow_payload_numbers_valid(data):
+            return False
         if data.get("_flow_available") is True:
-            # P1-A：即使源明确返回过资金记录，所有金额也必须是有限实数。
-            # 旧缓存若含 NaN/Infinity，不能因为它带 _flow_available 就放行。
-            core = ("main_force", "super_large", "large_order")
-            for field in core:
-                value = data.get(field)
-                if (isinstance(value, bool) or not isinstance(value, (int, float))
-                        or not math.isfinite(float(value))):
-                    return False
-            for field in ("middle_order", "small_order"):
-                value = data.get(field)
-                if value is None:
-                    continue
-                if (isinstance(value, bool) or not isinstance(value, (int, float))
-                        or not math.isfinite(float(value))):
-                    return False
             return True
         flow_fields = ["main_force", "super_large", "large_order",
                        "middle_order", "small_order"]

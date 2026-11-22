@@ -45,8 +45,9 @@ git log --oneline -5
 只有在**停服维护**场景才允许，并且必须：
 
 1. 先备份整个缓存文件；
-2. 使用应用自己的线程锁 + `flock` + 原子保存，不手写 JSON；
-3. 失败就放弃，不强行覆盖。
+2. 用 `_load_cache_strict()` 读取（损坏必须抛 `CacheCorrupt`，不能用可能返回空视图的 `_load_cache()`）；
+3. 用 `_cache_delete_key()` 同一个事务删除，并带上**版本凭据**；
+4. 失败就放弃，不强行覆盖。
 
 ```bash
 # 1) 停掉 web 进程后备份
@@ -54,23 +55,38 @@ cp _data_cache.json "_data_cache.json.bak-$(date +%Y%m%d%H%M%S)"
 ```
 
 ```python
-# 2) 在项目根目录执行：复用 data_service 的事务机制
+# 2) 在项目根目录执行：使用 S3-7A 已验证的删除事务
 import data_service as d
 
-with d._CACHE_LOCK:                 # 进程内锁
-    with d._cache_file_lock():      # 跨进程 flock
-        cache = d._load_cache()     # 损坏会抛 CacheCorrupt，不要吞掉
-        if "market_flow" in cache:
-            cache.pop("market_flow")
-            if not d._save_cache(cache):   # 临时文件 + fsync + os.replace
-                raise SystemExit("cache save failed; 原文件未动，保留备份")
+cache = d._load_cache_strict()          # 损坏 -> CacheCorrupt，必须停手
+entry = cache.get("market_flow")
+if not isinstance(entry, dict) or "__data" not in entry:
+    raise SystemExit("没有可验证的 market_flow 条目；保留原缓存")
+
+ok = d._cache_delete_key(
+    "market_flow",
+    expected_hash=d._fingerprint(entry["__data"]),
+    expected_fetched_at=entry.get("fetched_at"),
+)
+if not ok:
+    raise SystemExit("删除被拒绝（版本已变/只读/未知信封/写盘失败）；保留原缓存")
 ```
+
+`_cache_delete_key()` 会：
+
+- 自己持有 `_CACHE_LOCK` + `_cache_file_lock()`；
+- 在锁内重新 `_load_cache_strict()`，不复用锁外快照；
+- 校验 `data_hash` + `fetched_at`，条目已被别的进程更新就拒绝；
+- 遇到未知版本/损坏信封/只读闩锁一律保留；
+- 在**同一次落盘**里删除业务条目和 `__data_meta__` 镜像。
+
+不要自己写 `fcntl` + JSON 读改写；也不要先 `cache.pop()` 再调 `_save_cache()`。
 
 注意：
 
 - 这是**运维兜底**，不是本轮授权内的批量迁移；
 - 不要删除整个 `_data_cache.json`，也不要遍历删除多个键；
-- 若 `_load_cache()` 报 `CacheCorrupt`，按 S3-7A 的只读保护流程处理，不要覆盖。
+- 若 `_load_cache_strict()` 报 `CacheCorrupt`，按 S3-7A 的只读保护流程处理，不要覆盖。
 
 ## 4. v1 旧缓存
 

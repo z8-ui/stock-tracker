@@ -5,6 +5,20 @@
 
 from config import COLORS, HEATMAP_COLORS
 from datetime import datetime
+import math
+
+
+def _finite_amount(value):
+    """图表只接受有限实数；None/NaN/Infinity/bool 一律显示为空（"--"）。
+
+    r3 防御层：业务层已经拒绝非有限缓存；这里保证即使有人直接调用
+    build_market_flow_chart()，输出 JSON 也不会出现 NaN/Infinity。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(float(value)) else None
 
 
 def _market_flow_scope_label(flow_data):
@@ -45,10 +59,10 @@ def build_market_flow_chart(flow_data):
 
     items = [
         # 中单/小单可能是 None（源没给金额）——原样透出，前端显示 "--"，不补 0
-        {"name": "超大单", "value": flow_data.get("super_large")},
-        {"name": "大单", "value": flow_data.get("large_order")},
-        {"name": "中单", "value": flow_data.get("middle_order")},
-        {"name": "小单", "value": flow_data.get("small_order")},
+        {"name": "超大单", "value": _finite_amount(flow_data.get("super_large"))},
+        {"name": "大单", "value": _finite_amount(flow_data.get("large_order"))},
+        {"name": "中单", "value": _finite_amount(flow_data.get("middle_order"))},
+        {"name": "小单", "value": _finite_amount(flow_data.get("small_order"))},
     ]
     # `date` 是腾讯报价日期（旧字段，保留兼容）；资金自己的业务日期是 flow_asof。
     # 东财没有可信日期时，标题只能写"报价日"，不能把它冒充成资金交易日。
@@ -76,10 +90,10 @@ def build_market_flow_chart(flow_data):
         "quote_date": quote_date,
         "flow_asof": fund_date or "unknown",
         "date_source": date_source,
-        "main_force": flow_data.get("main_force", 0),
+        "main_force": _finite_amount(flow_data.get("main_force", 0)),
         "index_name": flow_data.get("index_name", "上证指数"),
-        "index_price": flow_data.get("index_price", 0),
-        "index_change": flow_data.get("index_change", 0),
+        "index_price": _finite_amount(flow_data.get("index_price", 0)),
+        "index_change": _finite_amount(flow_data.get("index_change", 0)),
         "items": items,
         # value 为 None 时不能直接比大小（会 TypeError）；None 按"流出色"渲染，不影响数值
         "colors": [COLORS["主力净流入"] if (i["value"] or 0) > 0 else COLORS["主力净流出"]
