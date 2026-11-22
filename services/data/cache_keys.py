@@ -29,7 +29,10 @@ _MAX_DAYS = 250
 # 所有键的身份规则版本。S1 不做身份迁移，全部为 1。
 KEY_VERSION = 1
 
-_SCOPED = re.compile(r"^stockflow_hist_(?P<code>[A-Za-z0-9]+)_d(?P<days>\d{1,3})$")
+# 只接受 ASCII 数字；d0 / d005 / d251 / d999 / Unicode 数字都不匹配。
+# 先由正则排除前导零与超长，再由 parse() 用 build() 反证一次：
+# 「能被解析」必须等价于「能被 build() 规范构造」。
+_SCOPED = re.compile(r"^stockflow_hist_(?P<code>[A-Za-z0-9]+)_d(?P<days>[1-9][0-9]{0,2})$")
 _LEGACY = re.compile(r"^stockflow_hist_(?P<code>[A-Za-z0-9]+)$")
 _CODE = re.compile(r"^[A-Za-z0-9]+$")
 
@@ -113,12 +116,19 @@ def spec(ref):
 
 
 def _norm_days(days) -> int:
-    """严格整数：拒绝 bool、float、带符号/小数/空白字符串。"""
+    """严格整数：拒绝 bool、float、带符号/小数/空白字符串、Unicode 数字。
+
+    字符串先在**进 int() 之前**卡长度：4400 位数字会让 int() 抛
+    `Exceeds the limit (4300 digits)`，虽然也是 ValueError，但那是解释器
+    上限而不是本函数的契约；`days` 最大 250，4 位以上一定越界。
+    """
     if isinstance(days, bool):
         raise ValueError("days_invalid:%r" % (days,))
     if isinstance(days, int):
         value = days
-    elif isinstance(days, str) and days.isascii() and days.isdigit():
+    elif isinstance(days, str):
+        if not days.isascii() or not days.isdigit() or len(days) > 4:
+            raise ValueError("days_invalid:%r" % (days,))
         value = int(days)
     else:
         raise ValueError("days_invalid:%r" % (days,))
@@ -169,7 +179,17 @@ def build(name: str, **params) -> str:
 
 
 def parse(key):
-    """反解缓存键 → ParsedKey；未知键返回 None。"""
+    """反解缓存键 → ParsedKey；未知/非规范键返回 None。
+
+    scoped 键必须**同时**满足三件事，缺一即视为未知（不猜参数身份）：
+
+    1. ASCII 正则匹配（`d005` / `d0` / Unicode 数字 / 非法代码字符都不匹配）；
+    2. days 在 1–250（`d251`、`d999` 虽匹配正则但越界）；
+    3. 用同一个 `build()` 反证：`build(**params) == key`。
+       前导零、额外分隔符等任何 build() 不会产出的形态都会在这里被拒绝。
+
+    旧未 scoped 键 `stockflow_hist_{code}` 仍然是 legacy（params=None）。
+    """
     if not isinstance(key, str) or not key:
         return None
     spec_ = _REGISTRY.get(key)
@@ -178,9 +198,15 @@ def parse(key):
         return ParsedKey(key, spec_, params)
     match = _SCOPED.match(key)
     if match:
+        code = match.group("code")
+        days = int(match.group("days"))
+        if not (_MIN_DAYS <= days <= _MAX_DAYS):
+            return None
+        # 唯一的规范构造器说了算：parse 不能接受 build 构造不出来的键。
+        if build("stockflow_hist", code=code, days=days) != key:
+            return None
         return ParsedKey(key, _REGISTRY["stockflow_hist"],
-                         {"code": match.group("code"),
-                          "days": int(match.group("days"))})
+                         {"code": code, "days": days})
     match = _LEGACY.match(key)
     if match:
         # 旧键参数未知：不猜 5/20
@@ -213,29 +239,37 @@ def family_of(key) -> str:
 
 
 def split_stockflow_key(key):
-    """解析资金流键 → (code, days|None, legacy: bool)；不是资金流键返回 None。"""
+    """解析资金流键 → (code, days|None, legacy: bool)；不是资金流键返回 None。
+
+    与 `parse()` 共用同一套规则：`d005` / `d251` / `d999` / Unicode 数字
+    既不能当作 scoped 键，也不能被拆出参数。
+    """
     if not isinstance(key, str):
         return None
-    match = _SCOPED.match(key)
-    if match:
-        return match.group("code"), int(match.group("days")), False
-    match = _LEGACY.match(key)
-    if match:
-        return match.group("code"), None, True
+    parsed = parse(key)
+    if parsed is None:
+        return None
+    if parsed.spec.kind == "scoped":
+        params = parsed.params or {}
+        return params["code"], params["days"], False
+    if parsed.spec.kind == "legacy":
+        return key[len(STOCKFLOW_PREFIX):], None, True
     return None
 
 
 def params_for_key(key):
     """从缓存键解析参数。
 
-    返回 dict；`None` 表示**参数未知**（旧未 scoped 资金流键），
-    调用方不得据此推断 5/20 口径，也不得写入 v2 信封。
+    返回 dict；`None` 表示**参数未知**（旧未 scoped 资金流键，或形如
+    `stockflow_hist_...` 但不符合规范构造的损坏键），调用方不得据此推断
+    5/20 口径，也不得写入 v2 信封。非资金流的未知键仍返回 `{}`（与旧行为一致）。
     """
     if not isinstance(key, str):
         return None
     parsed = parse(key)
     if parsed is None:
-        return {}
+        # 损坏的 stockflow 键：不能退化成 {} 被当成"无参数/合法身份"。
+        return None if key.startswith(STOCKFLOW_PREFIX) else {}
     return None if parsed.params is None else dict(parsed.params)
 
 

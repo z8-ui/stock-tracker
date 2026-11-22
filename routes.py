@@ -27,6 +27,7 @@ from chart_builder import (
     build_stock_flow_chart, build_valuation_chart
 )
 from config import APP_NAME, STOCK_WATCHLIST, VALUATION_WATCHLIST, DEEPSEEK_API_KEY
+from services.data.normalizers import secid as _secid
 
 bp = Blueprint("main", __name__)
 
@@ -277,26 +278,55 @@ def api_stock_quote():
     return jsonify({"code": 500, "msg": "数据获取失败"})
 
 
+def _parse_days_param(raw):
+    """HTTP `days` 参数 → 1–250 的 int；任何非法输入返回 None。
+
+    刻意不写 `int(raw)` 再比范围：Python 3.11+ 对 >4300 位的十进制字符串
+    会抛 ValueError（`Exceeds the limit ...`），在路由里就是未处理异常。
+    days 合法值最多 3 位，先卡长度既避免该异常，也让 4400 位输入走同一条
+    400 分支。
+    """
+    if raw is None:
+        return 20
+    if not isinstance(raw, str):
+        return None
+    if len(raw) > 3 or not raw.isascii() or not raw.isdigit():
+        return None
+    value = int(raw)
+    return value if 1 <= value <= 250 else None
+
+
 @bp.route("/api/stock-flow")
 def api_stock_flow():
     """个股资金流向。
 
     S3-7B S1：days 默认 20，只接受 1–250 的 ASCII 整数；非法值在进入
     data_service/Provider 之前就返回 400，避免把错误口径写进缓存。
+
+    S1-hardening（P2-B）：
+      - 数字先卡长度（>3 位必然越界），再进 int()，4400 位数字不会再触发
+        解释器 `int` 位数上限异常；
+      - 代码与 days 分别预校验：非法代码报"代码不合法"，绝不误报成 days 非法；
+      - 参数预校验失败时 Provider 调用次数严格为 0，也不写缓存。
     """
     code = request.args.get("code", "600519")
     name = request.args.get("name", "未知")
     raw_days = request.args.get("days")
-    if raw_days is None:
-        days = 20
-    elif raw_days.isascii() and raw_days.isdigit() and 1 <= int(raw_days) <= 250:
-        days = int(raw_days)
-    else:
+
+    days = _parse_days_param(raw_days)
+    if days is None:
         return jsonify({"code": 400, "msg": "days 必须是 1-250 的整数"}), 400
+    try:
+        _secid(code, "stock")
+    except (TypeError, ValueError):
+        return jsonify({"code": 400, "msg": "股票代码不合法（需 6 位 A 股代码）"}), 400
+
     try:
         data = get_stock_money_flow(code, days=days)
     except ValueError:
-        return jsonify({"code": 400, "msg": "days 必须是 1-250 的整数"}), 400
+        # days 已在上面校验；这里的 ValueError 只可能来自代码/参数，
+        # 不能再把它说成"days 非法"。
+        return jsonify({"code": 400, "msg": "股票代码或请求参数不合法"}), 400
     chart = build_stock_flow_chart(name, data)
     if chart:
         return jsonify({"code": 200, "data": chart})
