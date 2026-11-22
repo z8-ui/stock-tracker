@@ -279,10 +279,24 @@ def api_stock_quote():
 
 @bp.route("/api/stock-flow")
 def api_stock_flow():
-    """个股资金流向"""
+    """个股资金流向。
+
+    S3-7B S1：days 默认 20，只接受 1–250 的 ASCII 整数；非法值在进入
+    data_service/Provider 之前就返回 400，避免把错误口径写进缓存。
+    """
     code = request.args.get("code", "600519")
     name = request.args.get("name", "未知")
-    data = get_stock_money_flow(code)
+    raw_days = request.args.get("days")
+    if raw_days is None:
+        days = 20
+    elif raw_days.isascii() and raw_days.isdigit() and 1 <= int(raw_days) <= 250:
+        days = int(raw_days)
+    else:
+        return jsonify({"code": 400, "msg": "days 必须是 1-250 的整数"}), 400
+    try:
+        data = get_stock_money_flow(code, days=days)
+    except ValueError:
+        return jsonify({"code": 400, "msg": "days 必须是 1-250 的整数"}), 400
     chart = build_stock_flow_chart(name, data)
     if chart:
         return jsonify({"code": 200, "data": chart})

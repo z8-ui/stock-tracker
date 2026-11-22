@@ -1,51 +1,199 @@
-"""缓存键 → 参数映射（S3-7A P0-A）。
+"""缓存键注册表与身份版本（S3-7B S1）。
 
-参数是**缓存身份**的一部分，不是数据描述：`stockflow_hist_600519_d5` 与
-`..._d20` 各有独立的内存/SWR/single-flight/文件条目，永不互相填充。
+S3-7A 只对 `stockflow_hist` 做键级参数隔离；本模块把它扩展为**统一注册表**：
 
-本模块只做两件事（纯函数，不依赖 data_service，SWR 线程只拿 key 也能解析）：
+* 每个实际使用的缓存 family 登记为一个 `KeySpec`；
+* `build()` 统一构造，`parse()` 统一反解，`spec()` 查定义，`all_specs()` 枚举；
+* 所有键身份 `version=1`（与 S3-7A 的键格式逐字节一致）。
 
-* 构造 scoped key；
-* 从 key 反解 params（写入 v2 信封、读取时校验）。
+边界（S3-7B 设计补充 r1 §5）：
 
-S3-7A 只对 `stockflow_hist` 做键级隔离；其它 family 保持原键，params 用于
-信封绑定。全 key 注册表/版本化键留 S3-7B —— 不得把 7A 说成“全量键隔离完成”。
+* `KeySpec.version` 是**缓存键身份规则版本**，不是信封版本，也不是写入 rev；
+* 当前 schema=2 信封**不写** `key_version`，读取时隐含 1；
+* 只有键规则真正升级到 ≥2 时，才在对应切片启用 `meta.schema=3` 并落盘版本；
+* 本模块是纯函数，不依赖 data_service（SWR 线程只拿 key 也能解析）。
+
+旧未 scoped 键 `stockflow_hist_{code}` 参数未知：登记为 legacy，不可构造、
+不参与 5/20 请求，`params_for_key()` 继续返回 `None`（不猜口径）。
 """
 
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 STOCKFLOW_PREFIX = "stockflow_hist_"
 _MIN_DAYS = 1
 _MAX_DAYS = 250
 
+# 所有键的身份规则版本。S1 不做身份迁移，全部为 1。
+KEY_VERSION = 1
+
 _SCOPED = re.compile(r"^stockflow_hist_(?P<code>[A-Za-z0-9]+)_d(?P<days>\d{1,3})$")
 _LEGACY = re.compile(r"^stockflow_hist_(?P<code>[A-Za-z0-9]+)$")
+_CODE = re.compile(r"^[A-Za-z0-9]+$")
 
-_SIMPLE_FAMILIES = (
-    ("quote_", "code"),
-    ("fin_", "code"),
-    ("industry_pe_", "code"),
+
+@dataclass(frozen=True)
+class KeySpec:
+    """一个缓存 family 的身份定义（不可变，模块级单例）。"""
+
+    name: str
+    family: str
+    kind: str                 # exact | prefixed | scoped | legacy
+    template: str
+    params: tuple = ()        # build() 必须提供的参数名
+    version: int = KEY_VERSION
+    buildable: bool = True
+    parsed_params: tuple = () # parse() 返回的固定参数（如 mode=flow）
+
+    def describe(self) -> dict:
+        return {
+            "name": self.name,
+            "family": self.family,
+            "kind": self.kind,
+            "template": self.template,
+            "params": list(self.params),
+            "version": self.version,
+            "buildable": self.buildable,
+        }
+
+
+@dataclass(frozen=True)
+class ParsedKey:
+    """`parse()` 的结果：键、定义与参数。legacy 的 params 为 None。"""
+
+    key: str
+    spec: KeySpec
+    params: dict | None
+
+    @property
+    def name(self) -> str:
+        return self.spec.name
+
+    @property
+    def version(self) -> int:
+        return self.spec.version
+
+
+_SPECS = (
+    KeySpec("market_flow", "market_flow", "exact", "market_flow"),
+    KeySpec("sector_flow", "sector_flow", "exact", "sector_flow",
+            parsed_params=("mode", "flow")),
+    KeySpec("sector_valuation", "sector_valuation", "exact", "sector_valuation",
+            parsed_params=("mode", "valuation")),
+    KeySpec("stockflow_hist", "stockflow_hist", "scoped",
+            "stockflow_hist_{code}_d{days}", params=("code", "days")),
+    KeySpec("quote", "quote", "prefixed", "quote_{code}", params=("code",)),
+    KeySpec("fin", "fin", "prefixed", "fin_{code}", params=("code",)),
+    KeySpec("industry_pe", "industry_pe", "prefixed", "industry_pe_{code}",
+            params=("code",)),
+    KeySpec("stockflow_hist_legacy", "stockflow_hist_legacy", "legacy",
+            "stockflow_hist_{code}", buildable=False),
 )
+
+_REGISTRY = {spec.name: spec for spec in _SPECS}
+_PREFIXES = tuple((spec.template.split("{", 1)[0], spec)
+                  for spec in _SPECS if spec.kind == "prefixed")
+# 长前缀优先，避免未来 family 名前缀互相包含时误判
+_PREFIXES = tuple(sorted(_PREFIXES, key=lambda item: len(item[0]), reverse=True))
+
+
+def all_specs() -> tuple:
+    """按登记顺序返回全部 KeySpec（含不可构造的 legacy）。"""
+    return _SPECS
+
+
+def spec(ref):
+    """按 family 名或具体 key 查定义；查不到返回 None。"""
+    if ref in _REGISTRY:
+        return _REGISTRY[ref]
+    parsed = parse(ref)
+    return parsed.spec if parsed else None
 
 
 def _norm_days(days) -> int:
-    try:
-        value = int(days)
-    except (TypeError, ValueError):
+    """严格整数：拒绝 bool、float、带符号/小数/空白字符串。"""
+    if isinstance(days, bool):
         raise ValueError("days_invalid:%r" % (days,))
-    if isinstance(days, bool) or not (_MIN_DAYS <= value <= _MAX_DAYS):
+    if isinstance(days, int):
+        value = days
+    elif isinstance(days, str) and days.isascii() and days.isdigit():
+        value = int(days)
+    else:
+        raise ValueError("days_invalid:%r" % (days,))
+    if not (_MIN_DAYS <= value <= _MAX_DAYS):
         raise ValueError("days_out_of_range:%r" % (days,))
     return value
 
 
-def stockflow_hist_key(code, days) -> str:
-    """`stockflow_hist_{code}_d{days}` —— 5 天与 20 天不再共用一个键。"""
-    code = str(code or "").strip()
-    if not code:
+def _norm_code(code) -> str:
+    value = str(code or "").strip()
+    if not value:
         raise ValueError("code_empty")
-    return "%s%s_d%d" % (STOCKFLOW_PREFIX, code, _norm_days(days))
+    if not _CODE.match(value):
+        raise ValueError("code_invalid:%r" % (code,))
+    return value
+
+
+def _check_params(spec_: KeySpec, params: dict) -> dict:
+    given = set(params)
+    required = set(spec_.params)
+    if given != required:
+        raise ValueError("params_mismatch:%s:expected=%s:got=%s"
+                         % (spec_.name, sorted(required), sorted(given)))
+    out = {}
+    if "code" in required:
+        out["code"] = _norm_code(params["code"])
+    if "days" in required:
+        out["days"] = _norm_days(params["days"])
+    return out
+
+
+def build(name: str, **params) -> str:
+    """构造缓存键。参数必须与 KeySpec 完全一致（多传/少传都报错）。"""
+    spec_ = _REGISTRY.get(name)
+    if spec_ is None:
+        raise ValueError("spec_unknown:%s" % (name,))
+    if not spec_.buildable:
+        raise ValueError("spec_not_buildable:%s" % (name,))
+    if spec_.kind == "exact":
+        if params:
+            raise ValueError("params_mismatch:%s:expected=[]:got=%s"
+                             % (name, sorted(params)))
+        return spec_.template
+    values = _check_params(spec_, params)
+    if spec_.kind == "scoped":
+        return spec_.template.format(code=values["code"], days=values["days"])
+    return spec_.template.format(code=values["code"])
+
+
+def parse(key):
+    """反解缓存键 → ParsedKey；未知键返回 None。"""
+    if not isinstance(key, str) or not key:
+        return None
+    spec_ = _REGISTRY.get(key)
+    if spec_ is not None and spec_.kind == "exact":
+        params = dict(zip(spec_.parsed_params[::2], spec_.parsed_params[1::2]))
+        return ParsedKey(key, spec_, params)
+    match = _SCOPED.match(key)
+    if match:
+        return ParsedKey(key, _REGISTRY["stockflow_hist"],
+                         {"code": match.group("code"),
+                          "days": int(match.group("days"))})
+    match = _LEGACY.match(key)
+    if match:
+        # 旧键参数未知：不猜 5/20
+        return ParsedKey(key, _REGISTRY["stockflow_hist_legacy"], None)
+    for prefix, spec_ in _PREFIXES:
+        if key.startswith(prefix) and len(key) > len(prefix):
+            return ParsedKey(key, spec_, {"code": key[len(prefix):]})
+    return None
+
+
+def stockflow_hist_key(code, days) -> str:
+    """兼容入口：`stockflow_hist_{code}_d{days}`。"""
+    return build("stockflow_hist", code=code, days=days)
 
 
 def is_legacy_unscoped_stockflow(key) -> bool:
@@ -54,20 +202,14 @@ def is_legacy_unscoped_stockflow(key) -> bool:
 
 
 def family_of(key) -> str:
-    if not isinstance(key, str):
+    parsed = parse(key)
+    if parsed is None:
         return ""
-    if key == "market_flow":
-        return "market_flow"
-    if key in ("sector_flow", "sector_valuation"):
-        return key
-    if _SCOPED.match(key):
+    if parsed.spec.kind == "scoped":
         return "stockflow_hist_scoped"
-    if _LEGACY.match(key):
+    if parsed.spec.kind == "legacy":
         return "stockflow_hist_legacy"
-    for prefix, _ in _SIMPLE_FAMILIES:
-        if key.startswith(prefix) and len(key) > len(prefix):
-            return prefix.rstrip("_")
-    return ""
+    return parsed.spec.family
 
 
 def split_stockflow_key(key):
@@ -91,22 +233,16 @@ def params_for_key(key):
     """
     if not isinstance(key, str):
         return None
-    if key == "market_flow":
+    parsed = parse(key)
+    if parsed is None:
         return {}
-    if key == "sector_flow":
-        return {"mode": "flow"}
-    if key == "sector_valuation":
-        return {"mode": "valuation"}
-    parsed = split_stockflow_key(key)
-    if parsed is not None:
-        code, days, legacy = parsed
-        if legacy:
-            return None                     # 参数未知：不猜 days
-        return {"code": code, "days": days}
-    for prefix, field in _SIMPLE_FAMILIES:
-        if key.startswith(prefix) and len(key) > len(prefix):
-            return {field: key[len(prefix):]}
-    return {}
+    return None if parsed.params is None else dict(parsed.params)
+
+
+def key_version(key):
+    """键身份规则版本；未知键返回 None。"""
+    parsed = parse(key)
+    return parsed.version if parsed else None
 
 
 def params_equal(a, b) -> bool:

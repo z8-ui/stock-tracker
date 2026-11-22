@@ -1476,10 +1476,11 @@ def get_market_flow():
             "index_change": index_change
         }
 
-    out = _cached_get("market_flow", _fetch, validate_fn=_has_valid_data)
+    key = _cache_keys.build("market_flow")
+    out = _cached_get(key, _fetch, validate_fn=_has_valid_data)
     # 旧口径缓存（v1）自愈：里面的中单/小单是错的，不能继续展示，重取一次覆盖
     if isinstance(out, dict) and out.get("_flow_fields_v") != 2:
-        out = _cached_get("market_flow", _fetch, validate_fn=_has_valid_data, force=True)
+        out = _cached_get(key, _fetch, validate_fn=_has_valid_data, force=True)
     return out
 
 
@@ -1914,7 +1915,7 @@ def get_sector_flow(trace=None):
         - 刷新失败仍返回旧数据，但元数据保持 unknown/stale，不冒充完整。
       合法的 5 行测试缓存同样不会被删，只会在下一次成功刷新时被真实数据替换。
     """
-    return _sector_cached_get("sector_flow", "flow", SECTOR_FLOW_TTL, trace=trace)
+    return _sector_cached_get(_cache_keys.build("sector_flow"), "flow", SECTOR_FLOW_TTL, trace=trace)
 
 
 # ==============================================================
@@ -1978,7 +1979,7 @@ def quote_cache_meta(stock_code):
       - last_fetch_status 最近一次真实抓取的结果：ok / failed / none
       - status            对外三态：live（本次真抓）/ cached（任何缓存来源）/ unavailable（无数据）
     """
-    key = f"quote_{stock_code}"
+    key = _cache_keys.build("quote", code=stock_code)
     meta = cache_meta(key)
     served = _QUOTE_SERVED.get(stock_code)
     attempt = _QUOTE_ATTEMPT.get(stock_code)
@@ -2015,7 +2016,7 @@ def get_stock_quote(stock_code) -> dict | None:
     返回的 18 个字段里不带任何元数据 —— 需要"这是不是缓存/多旧"时用 quote_cache_meta()，
     避免为了内部可观测性去改动前端 API 契约。
     """
-    key = f"quote_{stock_code}"
+    key = _cache_keys.build("quote", code=stock_code)
     provider = _providers.get("tencent_quote")
     trace: dict = {}                        # _cached_get 写入本次真实来源
 
@@ -2075,7 +2076,7 @@ def get_stock_money_flow(stock_code, days=20):
     5 天与 20 天在内存/SWR/single-flight/文件/休市/force 各层都是两个独立条目，
     旧未 scoped 键 `stockflow_hist_{code}` 保留但不读取（参数未知，不猜口径）。
     """
-    key = _cache_keys.stockflow_hist_key(stock_code, days)
+    key = _cache_keys.build("stockflow_hist", code=stock_code, days=days)
     days = int(days)
     captured = {}
 
@@ -2234,7 +2235,8 @@ def _fin_values_finite(fin):
 
 def _fin_memory_invalid(stock_code):
     """内存里那条 F10 是否存在且非法（不存在 → False，不构成问题）。"""
-    entry = _IN_MEMORY_CACHE.get(f"fin_{stock_code}")
+    key = _cache_keys.build("fin", code=stock_code)
+    entry = _IN_MEMORY_CACHE.get(key)
     if not isinstance(entry, dict):
         return False
     return not _fin_values_finite(entry.get("data"))
@@ -2242,7 +2244,7 @@ def _fin_memory_invalid(stock_code):
 
 def _drop_fin_memory(stock_code):
     """只淘汰内存条目（含它自己的 _LAST_SUCCESS 时间）。文件缓存一个字不动。"""
-    key = f"fin_{stock_code}"
+    key = _cache_keys.build("fin", code=stock_code)
     with _CACHE_LOCK:
         had = _IN_MEMORY_CACHE.pop(key, None) is not None
         _LAST_SUCCESS.pop(key, None)
@@ -2256,7 +2258,7 @@ def _drop_fin_file(stock_code, expected_hash=None, expected_fetched_at=None):
     锁内重新加载、只删除与调用方验证过的那一份相同的条目。另一进程已经写入
     的新财报（hash/时间不同）必须保留。返回是否真的删除并写盘成功。
     """
-    return _cache_delete_key(f"fin_{stock_code}", expected_hash,
+    return _cache_delete_key(_cache_keys.build("fin", code=stock_code), expected_hash,
                              expected_fetched_at)
 
 
@@ -2265,7 +2267,8 @@ def _fin_memory_snapshot(stock_code):
 
     只读不删，也不改时间 —— 用于"文件缓存坏了、上游又不可达"时的降级回退。
     """
-    entry = _IN_MEMORY_CACHE.get(f"fin_{stock_code}")
+    key = _cache_keys.build("fin", code=stock_code)
+    entry = _IN_MEMORY_CACHE.get(key)
     if not isinstance(entry, dict):
         return None, None
     data = entry.get("data")
@@ -2428,7 +2431,7 @@ def _fin_legacy_label(status):
 
 def _fin_get_with_cache(stock_code, refresh, trace):
     """真正干活的部分：缓存读取、坏缓存淘汰、有界重抓、合法回退。状态写进 trace。"""
-    key = f"fin_{stock_code}"
+    key = _cache_keys.build("fin", code=stock_code)
     trace.setdefault("attempts", 0)
     trace.setdefault("cache_rejected", False)
 
@@ -2644,7 +2647,7 @@ def _industry_pe_cache_ok(value):
 
 def _drop_industry_pe_memory(stock_code):
     """只淘汰这一只股票的内存条目（含该 key 的 _LAST_SUCCESS）。"""
-    key = f"industry_pe_{stock_code}"
+    key = _cache_keys.build("industry_pe", code=stock_code)
     _IN_MEMORY_CACHE.pop(key, None)
     _LAST_SUCCESS.pop(key, None)
 
@@ -2656,17 +2659,18 @@ def _drop_industry_pe_file(stock_code, expected_hash=None, expected_fetched_at=N
     其它键的并发更新不得被旧快照抹掉，同键新值不得被旧删除误删。
     """
     try:
-        return _cache_delete_key(f"industry_pe_{stock_code}", expected_hash,
-                                 expected_fetched_at)
+        return _cache_delete_key(_cache_keys.build("industry_pe", code=stock_code),
+                                 expected_hash, expected_fetched_at)
     except Exception:
         # 与旧行为一致：清理失败不能把估值请求打成 500；但绝不报告成功。
-        _note_cache_write(False, "write_failed", f"industry_pe_{stock_code}")
+        _note_cache_write(False, "write_failed",
+                          _cache_keys.build("industry_pe", code=stock_code))
         return False
 
 
 def _industry_pe_memory_snapshot(stock_code):
     """读内存条目：过校验才返回 (data, ts)，**不删、不改时间戳**。"""
-    entry = _IN_MEMORY_CACHE.get(f"industry_pe_{stock_code}")
+    entry = _IN_MEMORY_CACHE.get(_cache_keys.build("industry_pe", code=stock_code))
     if not isinstance(entry, dict):
         return None, None
     data, ts = entry.get("data"), entry.get("time")
@@ -2805,7 +2809,7 @@ def get_industry_pe(stock_code, refresh=False, trace=None):
         _industry_pe_trace_init(trace, stock_code)
     # 每次业务调用从空开始：诊断只描述"这一次"，不继承上一次的 problem/layer
     _INDUSTRY_PE_LAST_DIAG = {}
-    key = f"industry_pe_{stock_code}"
+    key = _cache_keys.build("industry_pe", code=stock_code)
     attempts = {"n": 0}          # 本次业务调用里真正打到 Provider 的次数（有界证明）
     records = []                 # [(thread_id, {status,error})]：区分前台/后台 SWR
 
@@ -3355,5 +3359,5 @@ def get_sector_valuation(trace=None):
     S3-3B：PB 全为 null 是上游真实口径（只记 notes=pb_unavailable:N），
     496 行对齐 total 时完整性仍然是 complete —— 不能因为字段缺失就把整份数据判成 partial。
     """
-    return _sector_cached_get("sector_valuation", "valuation", SECTOR_VALUATION_TTL,
-                              trace=trace)
+    return _sector_cached_get(_cache_keys.build("sector_valuation"), "valuation",
+                              SECTOR_VALUATION_TTL, trace=trace)
