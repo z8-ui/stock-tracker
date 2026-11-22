@@ -401,7 +401,9 @@ class TestCompat(unittest.TestCase):
                 return Resp(quote_text(code="000001", name="上证指数",
                                        price="3649.18", trade_time="20261106150000"))
             return Resp(json.dumps({"data": {"diff": [
-                {"f62": 3.2e8, "f66": 1.1e8, "f69": -2.0e7, "f72": 8.0e7, "f75": -5.0e7}]}}))
+                {"f12": "000001", "f14": "上证指数",
+                 "f62": 3.2e8, "f66": 1.1e8, "f69": -2.0e7,
+                 "f72": 8.0e7, "f75": -5.0e7}]}}))
         with mock.patch.object(d.requests, "get", side_effect=fake_get):
             out = d.get_market_flow()
         self.assertEqual(out["index_name"], "上证指数")

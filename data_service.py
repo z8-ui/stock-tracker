@@ -678,7 +678,15 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
         return out
 
     record = record if isinstance(record, dict) else {}
-    rows = len(served_data)
+    # rows：优先用元数据里**捕获时**记录的行数。市场资金是 dict（不是 list），
+    # `len(served_data)` 会变成字段个数，永远对不上 total=2。
+    rec_rows = record.get("rows")
+    if isinstance(rec_rows, int) and not isinstance(rec_rows, bool) and rec_rows >= 0:
+        rows = rec_rows
+    elif isinstance(served_data, (list, dict)):
+        rows = len(served_data)
+    else:
+        rows = 1
     completeness = str(record.get("completeness") or "unknown")
     total = record.get("total")
     if completeness == "complete" and (total is None or rows != total):
@@ -1057,20 +1065,27 @@ def yuan_to_yi(value):
 
 
 def _has_valid_data(data):
-    """检查 dict 数据是否有真实值（非全零/全空）"""
+    """检查市场资金 dict 是否包含**真实的资金记录**（不是全零/全空）。
+
+    S2-C 修正：这里不再要求 `index_price > 0`。
+    指数报价（腾讯）与资金流（东财）是两个独立来源：报价失败不能让已经
+    成功拿到的资金数据变成"没有数据"；反过来，资金源失败时上游返回 None，
+    也不会因为报价存在就凭空组装出 0 亿资金合计。
+
+    判据：
+      - 源明确返回过资金记录（`_flow_available is True`）→ 全 0 也是真实数据；
+      - 旧缓存没有该标记 → 退回"至少一项非零"的保守判断，避免把空结果当行情。
+    """
     if not data:
         return False
-    # 对于市场资金流：必须有真实的 fund flow 数据（主力资金非零或拆分项非零）
     if "main_force" in data:
-        flow_fields = ["main_force", "super_large", "large_order", "middle_order", "small_order"]
-        has_index = abs(data.get("index_price", 0)) > 0.01
-        if not has_index:
-            return False
-        # 源明确返回过资金记录（diff 非空）→ 即使每一项都恰好是 0.00 亿，也是真实数据。
-        # 只有"根本没拿到资金记录"时，才退回按数值非零判断（避免把空结果当行情）。
         if data.get("_flow_available") is True:
             return True
-        vals = [data.get(f) for f in flow_fields if isinstance(data.get(f), (int, float))]
+        flow_fields = ["main_force", "super_large", "large_order",
+                       "middle_order", "small_order"]
+        vals = [data.get(f) for f in flow_fields
+                if isinstance(data.get(f), (int, float))
+                and not isinstance(data.get(f), bool)]
         return any(abs(v) > 0.01 for v in vals)
     return True
 
@@ -1394,93 +1409,186 @@ MARKET_FLOW_INDICES = (
 )
 
 
-def get_market_flow():
-    """全市资金流向（基于东方财富真实数据 + 文件缓存）"""
-    def _fetch():
-        # 只有真正从行情源拿到时间才填：以前默认 datetime.now()，
-        # 源不给时间（或干脆没数据）时会把"今天"当成交易日写进页面，属于凭空生成日期。
-        date = ""
-        index_name = "上证指数"
-        index_price = 0
-        index_change = 0
+def _provider_status(result):
+    """ProviderResult → 请求级四态（success/partial/empty/failed/not_attempted）。
 
-        # 并行调用腾讯（大盘行情） + 东方财富（资金流向）
-        # 东财这一段整体交给 Provider：ulist.np 的 diff 是"每指数一条快照"，不是 klines，
-        # 解析、元→亿、缺字段语义都在 Provider 里（见 §4.6 设计）。
-        parts = None
-        flow_res = None
+    `unavailable` 表示根本没调用（未注册/主动关闭），归入 not_attempted；
+    `stale` 只应由缓存层产生，Provider 返回时按 success 处理。
+    """
+    if result is None:
+        return "failed"
+    status = getattr(result, "status", "") or "failed"
+    if status == "unavailable":
+        return "not_attempted"
+    return status if status in ("success", "partial", "empty", "failed", "stale") else "failed"
+
+
+def _market_flow_meta(value, fetched_at):
+    """market_flow 的 v2 元数据：只描述**这份数据本身**，不写请求状态。
+
+    * rows = 实际可用的指数条数；total = 配置的指数个数；
+    * completeness：两个指定指数都可用且中/小单齐全才是 complete；
+    * missing：缺失指数以 `index:<code>` 记；
+    * asof 来自腾讯快照的交易日 → asof_source=derived（东财 ulist 没有时间戳）；
+    * fetch_status 固定 not_attempted —— 持久化条目不代表任何一次请求。
+    """
+    indices = value.get("indices") or []
+    configured = value.get("configured_indices") or []
+    coverage = value.get("configured_index_coverage") or "unknown"
+    complete = (coverage == "complete" and not value.get("_flow_partial")
+                and len(indices) == len(configured))
+    missing = ["index:%s" % code for code in (value.get("missing_indices") or [])]
+    for code in (value.get("missing_amount_indices") or []):
+        item = "index:%s:amount" % code
+        if item not in missing:
+            missing.append(item)
+    date = str(value.get("date") or "").strip()
+    meta = {
+        "schema": _META_SCHEMA,
+        "cache_key": "market_flow",
+        "source": "eastmoney_flow",
+        "fetch_status": "not_attempted",
+        "completeness": "complete" if complete else "partial",
+        "rows": len(indices),
+        "total": len(configured) or None,
+        "missing": missing,
+        "notes": [],
+        "duplicates": int(value.get("duplicates") or 0),
+        "asof": date,
+        "asof_source": "derived" if date else "unknown",
+        "is_mock": False,
+    }
+    return meta
+
+
+def get_market_flow(trace=None):
+    """指定指数（上证 / 深证成指）资金合计。
+
+    口径（S2-B）：两个指数齐全只证明 `configured_index_coverage=complete`，
+    不推断全市场；`full_market_coverage` 恒为 unknown。缺失指数时 total 是
+    部分合计，标签由上层按 coverage 生成。
+    """
+    attempt = {}
+
+    def _fetch():
+        # 记录是谁执行的：只有本请求线程同步抓到的结果才能当作"本次请求状态"。
+        # SWR 后台线程同样会调用 _fetch，但那是另一次请求，不能写进本次 trace。
+        attempt["thread"] = threading.get_ident()
+
+        date = ""
+        index_name = MARKET_FLOW_INDICES[0]["name"]
+        index_price = None
+        index_change = None
+
+        # 并行调用腾讯（大盘行情） + 东方财富（资金流向），互不阻塞。
         with ThreadPoolExecutor(max_workers=2) as pool:
-            tencent_fut = pool.submit(_tencent_quote, "000001")
+            tencent_fut = pool.submit(_providers.call, "tencent_quote", "000001")
             em_fut = pool.submit(_providers.call, "eastmoney_flow",
                                  mode="market_snapshot", indices=MARKET_FLOW_INDICES)
-            parts = tencent_fut.result()
+            quote_res = tencent_fut.result()
             flow_res = em_fut.result()
 
+        quote_status = _provider_status(quote_res)
+        parts = quote_res.data if (quote_res is not None and quote_res.ok()) else None
         if parts:
-            index_name = parts[1] if parts[1] else "上证指数"
-            index_price = float(parts[3]) if parts[3] else 0
-            index_change = float(parts[32]) if len(parts) > 32 and parts[32] else 0
-            date = parts[30][:8] if len(parts) > 30 and parts[30] else date
+            try:
+                name = parts[1] if len(parts) > 1 and parts[1] else index_name
+                price = float(parts[3]) if len(parts) > 3 and parts[3] else None
+                change = float(parts[32]) if len(parts) > 32 and parts[32] else None
+            except (TypeError, ValueError):
+                name, price, change = index_name, None, None
+                quote_status = "empty"
+            # 价格 <= 0（停牌/空字段）不是可用报价：保留 None，绝不写 0。
+            if price is None or price <= 0:
+                index_price = None
+                index_change = None
+                quote_status = "empty"
+            else:
+                index_name, index_price, index_change = name, price, change
+                if len(parts) > 30 and parts[30]:
+                    date = str(parts[30])[:8]
+        elif quote_status == "success":
+            quote_status = "empty"
 
-        main_force = 0
-        super_large = 0
-        large_order = 0
-        middle_order = 0
-        small_order = 0
-        flow_available = False      # 东财是否真的给了资金记录（区分"零值"与"没数据"）
-        flow_partial = False        # 中单/小单金额缺失 → 未知而不是 0
-
-        if flow_res is not None and flow_res.ok():
-            flow_available = True
-            total = flow_res.data["total"]
-            main_force = total["main_force"]
-            super_large = total["super_large"]
-            large_order = total["large_order"]
-            middle_order = total["middle_order"]
-            small_order = total["small_order"]
-            flow_partial = bool(flow_res.data.get("partial"))
-
-        # 只要有一边没拿到，就不能组装成"行情"：
-        #   - 没有指数 → 价格是假的 0；
-        #   - 没有资金记录（flow_available=False）→ 0.00 亿是"没数据"造出来的，不是真实零值。
-        # 两种都返回 None，让页面显示"暂无数据"。真实零值（源确实给了全 0 记录）不受影响。
-        if not flow_available or index_price <= 0:
+        flow_status = _provider_status(flow_res)
+        flow_data = flow_res.data if (flow_res is not None and flow_res.ok()) else None
+        if not isinstance(flow_data, dict):
+            # 资金源失败/为空：不拿报价伪造 0 亿合计。
+            attempt.update(flow=flow_status, quote=quote_status,
+                           flow_usable=False, quote_usable=index_price is not None)
+            return None
+        total = flow_data.get("total")
+        if not isinstance(total, dict):
+            # 一个可用金额都没有（例如全部缺 f62/f66/f72）：同样不造 0。
+            attempt.update(flow=flow_status, quote=quote_status,
+                           flow_usable=False, quote_usable=index_price is not None)
             return None
 
-        # 多源累加后的浮点尾巴统一收口（单位已是亿元，两位小数是接口契约）
-        main_force = round(main_force, 2)
-        super_large = round(super_large, 2)
-        large_order = round(large_order, 2)
-        middle_order = round(middle_order, 2) if middle_order is not None else None
-        small_order = round(small_order, 2) if small_order is not None else None
+        attempt.update(flow=flow_status, quote=quote_status,
+                       flow_usable=True, quote_usable=index_price is not None)
 
-        if flow_partial:
-            # 未知 ≠ 0：前端 fmt.money(None) 会显示 "--"
-            middle_order = None
-            small_order = None
+        def _num(v):
+            return round(v, 2) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
         return {
             # 字段口径版本：2 = 中单/小单取 f78/f84、金额一律 元→亿。
             # 旧缓存（v1）里的中单/小单是百分比被当成亿，读到就丢弃重取。
             "_flow_fields_v": 2,
-            "_flow_available": flow_available,
-            "_flow_partial": flow_partial,
-            "main_force": main_force,
-            "super_large": super_large,
-            "large_order": large_order,
-            "middle_order": middle_order,
-            "small_order": small_order,
+            "_flow_available": True,
+            "_flow_partial": bool(flow_data.get("partial")),
+            "main_force": _num(total.get("main_force")),
+            "super_large": _num(total.get("super_large")),
+            "large_order": _num(total.get("large_order")),
+            "middle_order": _num(total.get("middle_order")),
+            "small_order": _num(total.get("small_order")),
             "date": date,
             "index_name": index_name,
             "index_price": index_price,
-            "index_change": index_change
+            "index_change": index_change,
+            # S2-A/B：口径事实随数据一起返回（不是请求状态）
+            "configured_indices": list(flow_data.get("configured_indices") or []),
+            "configured_names": list(flow_data.get("configured_names") or []),
+            # 逐指数明细：元数据 rows 以它为准（dict 型数据不能再用 len()）
+            "indices": list(flow_data.get("indices") or []),
+            "configured_index_coverage": flow_data.get("configured_index_coverage") or "unknown",
+            "full_market_coverage": "unknown",
+            "missing_indices": list(flow_data.get("missing") or []),
+            "missing_amount_indices": list(flow_data.get("missing_amounts") or []),
+            "duplicates": int(flow_data.get("duplicates") or 0),
+            "unexpected_indices": list(flow_data.get("unexpected") or []),
         }
 
     key = _cache_keys.build("market_flow")
-    out = _cached_get(key, _fetch, validate_fn=_has_valid_data)
-    # 旧口径缓存（v1）自愈：里面的中单/小单是错的，不能继续展示，重取一次覆盖
+    out = _cached_get(key, _fetch, validate_fn=_has_valid_data,
+                      trace=trace, meta_fn=_market_flow_meta)
+    # 旧口径缓存（v1）自愈：里面的中单/小单是错的，不能继续展示，重取一次覆盖。
     if isinstance(out, dict) and out.get("_flow_fields_v") != 2:
-        out = _cached_get(key, _fetch, validate_fn=_has_valid_data, force=True)
+        out = _cached_get(key, _fetch, validate_fn=_has_valid_data,
+                          trace=trace, meta_fn=_market_flow_meta, force=True)
+
+    # ---- 请求级 Provider 状态（绝不落盘）----
+    served = (trace or {}).get("served") or "none"
+    ran_here = attempt.get("thread") == threading.get_ident()
+    if ran_here:
+        providers = {
+            "flow": {"name": "eastmoney_flow", "status": attempt.get("flow", "failed"),
+                     "usable": bool(attempt.get("flow_usable"))},
+            "quote": {"name": "tencent_quote", "status": attempt.get("quote", "failed"),
+                      "usable": bool(attempt.get("quote_usable"))},
+            "served_from": served,
+        }
+    else:
+        providers = {
+            "flow": {"name": "eastmoney_flow", "status": "not_attempted", "usable": None},
+            "quote": {"name": "tencent_quote", "status": "not_attempted", "usable": None},
+            "served_from": served,
+        }
+    if trace is not None:
+        trace["providers"] = providers
+
+    if isinstance(out, dict):
+        out = dict(out)                       # 注入只改本次返回值，不写回缓存
+        out["_providers"] = providers
     return out
 
 

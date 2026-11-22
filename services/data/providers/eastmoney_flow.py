@@ -43,6 +43,35 @@ HEADERS = {
 MODES = ("history", "today", "market_snapshot")
 
 
+MARKET_FIELDS = "f12,f14,f62,f66,f69,f72,f75,f78,f81,f84,f87"
+
+
+def _configured_indices(indices):
+    """校验并规范化请求的指数集合 → [(code, name), ...]。
+
+    S2-A：身份只由**代码**决定。配置里重复的代码直接报错 —— 重复累加
+    会让合计凭空翻倍，不能静默去重后继续。
+    """
+    rows = list(indices or [])
+    if not rows:
+        raise ProviderFormatError("eastmoney_flow", "market_snapshot 需要至少一个指数",
+                                  url=ULIST_URL)
+    out, seen = [], set()
+    for item in rows:
+        if not isinstance(item, dict):
+            raise ProviderFormatError("eastmoney_flow", "指数配置项不是对象", url=ULIST_URL)
+        code = str(item.get("code") or "").strip()
+        name = str(item.get("name") or "").strip()
+        if not code:
+            raise ProviderFormatError("eastmoney_flow", "指数配置项缺少 code", url=ULIST_URL)
+        if code in seen:
+            raise ProviderFormatError(
+                "eastmoney_flow", f"配置的指数代码重复：{code}", url=ULIST_URL)
+        seen.add(code)
+        out.append((code, name))
+    return out
+
+
 class EastMoneyFlowProvider(Provider):
     name = "eastmoney_flow"
     kind = "flow"
@@ -67,13 +96,12 @@ class EastMoneyFlowProvider(Provider):
             }
             text = self._http(KLINE_URL, params, timeout)
         elif mode == "market_snapshot":
-            rows = indices or []
-            if not rows:
-                raise ProviderFormatError(self.name, "market_snapshot 需要至少一个指数", url=ULIST_URL)
+            configured = _configured_indices(indices)
             params = {
                 "fltt": "2",
-                "fields": "f62,f66,f69,f72,f75,f78,f81,f84,f87",
-                "secids": ",".join(secid(r["code"], "index") for r in rows),
+                # f12=代码、f14=名称：对齐只认代码，名称只用于展示。
+                "fields": MARKET_FIELDS,
+                "secids": ",".join(secid(code, "index") for code, _name in configured),
             }
             text = self._http(ULIST_URL, params, timeout)
         else:
@@ -173,35 +201,76 @@ class EastMoneyFlowProvider(Provider):
             },
         }, parts[0]
 
-    # market_snapshot：diff 是快照对象数组；金额取 f62/f66/f72/f78/f84
+    # market_snapshot：diff 是快照对象数组；金额取 f62/f66/f72/f78/f84。
+    #
+    # S2-A 口径（只做“指定指数资金合计”，不冒充全市场）：
+    #   * 对齐只认 f12（代码），**绝不**用数组位置贴名称/金额；
+    #   * 请求之外的代码 → 忽略，不参与合计；
+    #   * 同代码重复 → 只取第一条，不重复累加；
+    #   * 缺 f12 → 无法识别身份，记为 unidentified，不当成任何指数；
+    #   * 缺失/金额不全的指数 → missing + coverage=partial，不用 0 补齐；
+    #   * 一个可用金额都没有 → total=None（不造 0），调用方不得组装行情。
     def _normalize_snapshot(self, raw, indices):
         try:
             js = json.loads(raw)
         except (TypeError, ValueError) as e:
             raise ProviderFormatError(self.name, "JSON 解析失败", url=ULIST_URL, cause=e)
-        diff = ((js.get("data") or {}).get("diff")) or []
-        if not diff:
+        data = js.get("data") or {}
+        diff = data.get("diff") if isinstance(data, dict) else None
+        if isinstance(diff, dict):            # np 缺省时 diff 可能是 {"0": {...}}
+            rows = list(diff.values())
+        elif isinstance(diff, list):
+            rows = list(diff)
+        elif diff in (None, ""):
+            rows = []
+        else:
+            raise ProviderFormatError(self.name, "diff 既不是数组也不是对象", url=ULIST_URL)
+        if not rows:
             raise ProviderEmpty(self.name, "diff 为空（没有任何指数快照）", url=ULIST_URL)
+        for pos, item in enumerate(rows):
+            if not isinstance(item, dict):
+                raise ProviderFormatError(
+                    self.name, f"diff 第 {pos + 1} 项不是对象", url=ULIST_URL)
 
-        out_rows = []
+        configured = _configured_indices(indices)
+        wanted = {code: name for code, name in configured}
+
+        matched, duplicate_codes, unexpected = {}, [], []
+        unidentified = 0
+        for item in rows:
+            code = str(item.get("f12") or "").strip()
+            if not code:
+                # 没有代码就没有身份；不能按位置猜它是哪个指数。
+                unidentified += 1
+                continue
+            if code not in wanted:
+                unexpected.append(code)       # 非请求指数：不参与合计
+                continue
+            if code in matched:
+                duplicate_codes.append(code)  # 重复：保留第一条，不累加
+                continue
+            matched[code] = item
+
+        out_rows, missing, missing_amounts = [], [], []
         total = {"main_force": 0.0, "super_large": 0.0, "large_order": 0.0,
                  "middle_order": 0.0, "small_order": 0.0}
-        partial = False
+        ms_complete = True
 
-        for i, item in enumerate(diff):
-            label = (indices[i].get("name") or "") if i < len(indices) else ""
-            if item.get("f12"):
-                label = item.get("f14") or label
+        for code, configured_name in configured:
+            item = matched.get(code)
+            if item is None:
+                missing.append(code)
+                continue
             try:
                 main = yuan_to_yi(item.get("f62"))
                 super_large = yuan_to_yi(item.get("f66"))
                 large = yuan_to_yi(item.get("f72"))
             except (TypeError, ValueError):
-                # 任一指数缺主力/超大/大单 → 整份快照不可用（与迁移前"宁可不显示"一致），
-                # 不剔除坏行后继续累加，否则页面的"全市资金"会少算一个指数却不提示。
-                raise ProviderFormatError(
-                    self.name, f"第 {i + 1} 个指数缺主力/超大单/大单金额（f62/f66/f72）",
-                    url=ULIST_URL)
+                # 该指数存在但金额不可用：整个指数不参与合计，绝不用 0 顶替。
+                missing.append(code)
+                missing_amounts.append(code)
+                continue
+
             row_partial = False
             try:
                 middle = yuan_to_yi(item.get("f78"))
@@ -209,9 +278,11 @@ class EastMoneyFlowProvider(Provider):
             except (TypeError, ValueError):
                 middle = small = None         # 中/小单缺失 = 未知，不是 0
                 row_partial = True
-                partial = True
+                ms_complete = False
+            name = str(item.get("f14") or configured_name or "").strip()
             out_rows.append({
-                "name": label, "main_force": main, "super_large": super_large,
+                "code": code, "name": name,
+                "main_force": main, "super_large": super_large,
                 "large_order": large, "middle_order": middle, "small_order": small,
                 "partial": row_partial,
             })
@@ -223,16 +294,50 @@ class EastMoneyFlowProvider(Provider):
             if small is not None:
                 total["small_order"] += small
 
-        if not out_rows:
-            raise ProviderEmpty(self.name, "所有指数快照都缺必需金额字段", url=ULIST_URL)
-
-        total = {k: round(v, 2) for k, v in total.items()}
-        if partial:
+        if out_rows and ms_complete:
+            total = {k: round(v, 2) for k, v in total.items()}
+        elif out_rows:
+            # 任一可用指数缺中/小单 → 合计未知，不拿部分行相加冒充总额。
+            total["main_force"] = round(total["main_force"], 2)
+            total["super_large"] = round(total["super_large"], 2)
+            total["large_order"] = round(total["large_order"], 2)
             total["middle_order"] = None
             total["small_order"] = None
-        return {
+        else:
+            total = None
+
+        coverage = ("complete" if len(out_rows) == len(configured)
+                    else "partial" if out_rows else "none")
+        data_partial = coverage != "complete" or not ms_complete or bool(missing)
+        notes = []
+        if unexpected:
+            notes.append("extra:%d" % len(unexpected))
+        for code in duplicate_codes:
+            notes.append("duplicate:%s" % code)
+        if unidentified:
+            notes.append("unidentified:%d" % unidentified)
+
+        out = {
             "indices": out_rows,
             "total": total,
-            "partial": partial,
+            "partial": data_partial,
+            "missing": missing,
+            "missing_amounts": missing_amounts,
+            "configured_indices": [code for code, _n in configured],
+            "configured_names": [name for _c, name in configured],
+            "configured_index_coverage": coverage,
+            # 两个指数齐全只能证明“指定指数”齐全；没有全市场口径证据。
+            "full_market_coverage": "unknown",
+            "duplicates": len(duplicate_codes),
+            "unexpected": unexpected,
             "unit": "亿元",
-        }, ""                                # ulist 不返回任何时间戳
+        }
+        extra = {
+            "missing": ["index:%s" % code for code in missing],
+            "completeness": "partial" if data_partial else "complete",
+            "notes": notes,
+            "duplicates": len(duplicate_codes),
+            "unexpected": unexpected,
+            "unidentified": unidentified,
+        }
+        return out, "", extra                # ulist 不返回任何时间戳

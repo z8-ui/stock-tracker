@@ -47,10 +47,13 @@ def tencent_index_text(trade_time="20261106150000", name="上证指数",
 
 
 def eastmoney_flow_ok():
-    return {"data": {"diff": [{"f62": 3.2e8, "f66": 1.1e8, "f69": -2.0e7,
-                               "f72": 8.0e7, "f75": -5.0e7},
-                              {"f62": -1.2e8, "f66": -4.0e7, "f69": 1.0e7,
-                               "f72": -3.0e7, "f75": 2.0e7}]}}
+    return {"data": {"diff": [
+        {"f12": "000001", "f14": "上证指数",
+         "f62": 3.2e8, "f66": 1.1e8, "f69": -2.0e7,
+         "f72": 8.0e7, "f75": -5.0e7},
+        {"f12": "399001", "f14": "深证成指",
+         "f62": -1.2e8, "f66": -4.0e7, "f69": 1.0e7,
+         "f72": -3.0e7, "f75": 2.0e7}]}}
 
 
 class Resp:
@@ -124,8 +127,8 @@ class TestChartPayloadHasDate(unittest.TestCase):
         assert chart is not None
         self.assertEqual(chart["date"], "")
         self.assertIsInstance(chart["date"], str)
-        # 空日期时标题不留一个空括号
-        self.assertEqual(chart["title"], "全市资金流向")
+        # 空日期时标题不留一个空括号；口径标签也不再写"全市"
+        self.assertEqual(chart["title"], "指定指数资金合计")
 
     def test_date_none_is_empty(self):
         chart = chart_builder.build_market_flow_chart(self._flow(date=None))

@@ -45,11 +45,15 @@ def index_text(price="3649.18", trade_time="20261106150000", name="上证指数"
 
 def flow_payload(rows=None):
     if rows is None:
-        rows = [{"f62": 3.2e8, "f66": 1.1e8, "f69": -2.0e7, "f72": 8.0e7, "f75": -5.0e7}]
+        rows = [{"f12": "000001", "f14": "上证指数",
+                 "f62": 3.2e8, "f66": 1.1e8, "f69": -2.0e7, "f72": 8.0e7, "f75": -5.0e7}]
     return json.dumps({"data": {"diff": rows}})
 
 
-ZERO_FLOW = [{"f62": 0, "f66": 0, "f69": 0, "f72": 0, "f75": 0}]
+ZERO_FLOW = [{"f12": "000001", "f14": "上证指数",
+              "f62": 0, "f66": 0, "f69": 0, "f72": 0, "f75": 0},
+             {"f12": "399001", "f14": "深证成指",
+              "f62": 0, "f66": 0, "f69": 0, "f72": 0, "f75": 0}]
 
 
 class Resp:
@@ -253,8 +257,14 @@ class TestTradingSessionFailures(Base):
         self.assertTrue(d._has_valid_data(dict(zeros)), "真实零值必须算有效数据")
         self.assertFalse(d._has_valid_data(dict(zeros, _flow_available=False)),
                          "没拿到记录的全零不能算有效")
-        self.assertFalse(d._has_valid_data(dict(zeros, index_price=0)),
-                         "没有指数价格不能算有效")
+        # S2-C：资金流与指数报价是两个源。报价失败（price=0/None）不能让
+        # 已成功拿到的资金记录变成"没有数据"。
+        self.assertTrue(d._has_valid_data(dict(zeros, index_price=0)),
+                        "报价失败不得让可用资金数据变为 empty")
+        self.assertTrue(d._has_valid_data(dict(zeros, index_price=None)))
+        # 旧缓存没有标记时仍按"至少一项非零"保守判断。
+        legacy = {k: v for k, v in zeros.items() if k != "_flow_available"}
+        self.assertFalse(d._has_valid_data(legacy))
 
 
 # ------------------------------------------------------------------ 6

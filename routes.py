@@ -223,7 +223,8 @@ def api_ready():
 
 @bp.route("/api/market-flow")
 def api_market_flow():
-    data = get_market_flow()
+    trace = {}
+    data = get_market_flow(trace=trace)
     chart = build_market_flow_chart(data)
     if chart:
         resp = {"code": 200, "data": chart}
@@ -235,8 +236,26 @@ def api_market_flow():
         # 数据自带 _stale（dict 型）时以它为准；格式化后的 asof 给前端显示
         resp["is_stale"] = bool((data or {}).get("_stale")) if isinstance(data, dict) and "_stale" in (data or {}) else meta["is_stale"]
         resp["asof"] = meta["asof"]
+        # S2：旧字段（is_stale/asof）保留兼容；可信度以 _cache 为准。
+        # v1 旧缓存没有 v2 元数据 → meta_status=missing、completeness/freshness=unknown，
+        # 不会被冒充成 complete/fresh。
+        if isinstance(data, dict):
+            resp["_cache"] = data_meta("market_flow", served_from=trace.get("served"),
+                                       trace=trace)
+            resp["coverage"] = {
+                "scope": "configured_indices",
+                "configured_indices": list(data.get("configured_indices") or []),
+                "configured_index_coverage": data.get("configured_index_coverage") or "unknown",
+                "full_market_coverage": "unknown",
+                "missing_indices": list(data.get("missing_indices") or []),
+            }
+        if trace.get("providers"):
+            resp["_providers"] = trace["providers"]
         return jsonify(resp)
-    return jsonify({"code": 500, "msg": "数据获取失败（非交易日或接口限制）"})
+    body = {"code": 500, "msg": "数据获取失败（资金源不可用，未用报价伪造合计）"}
+    if trace.get("providers"):
+        body["_providers"] = trace["providers"]
+    return jsonify(body), 500
 
 
 @bp.route("/api/heatmap")

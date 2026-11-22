@@ -7,9 +7,33 @@ from config import COLORS, HEATMAP_COLORS
 from datetime import datetime
 
 
+def _market_flow_scope_label(flow_data):
+    """资金合计的**口径标签**：只描述指定指数，不写成"全市"。
+
+    S2-B：两个指定指数齐全也只是 `configured_index_coverage=complete`，
+    没有全市场证据；缺失指数时必须明说是部分合计。
+    """
+    codes = [str(c) for c in (flow_data.get("configured_indices") or [])]
+    names = [str(n) for n in (flow_data.get("configured_names") or [])]
+    coverage = flow_data.get("configured_index_coverage") or "unknown"
+    missing = {str(c) for c in (flow_data.get("missing_indices") or [])}
+    if not names or not codes:
+        return "指定指数资金合计"
+    pairs = list(zip(codes, names))
+    if coverage == "complete":
+        return "指定指数资金合计（%s）" % "+".join(n for _c, n in pairs)
+    if coverage == "partial":
+        present = [n for c, n in pairs if c not in missing]
+        absent = [n for c, n in pairs if c in missing]
+        if present:
+            return "指定指数资金合计（部分：%s；缺%s）" % (
+                "+".join(present), "+".join(absent) if absent else "未知")
+    return "指定指数资金合计"
+
+
 def build_market_flow_chart(flow_data):
     """
-    全市资金走向 → 饼图 + 柱状图的数据
+    指定指数资金合计 → 饼图 + 柱状图的数据
     """
     if not flow_data:
         return None
@@ -24,8 +48,16 @@ def build_market_flow_chart(flow_data):
     # 交易日：来自 get_market_flow() 解析的腾讯行情（原样 8 位，如 20261106）。
     # 以前只拼进 title，前端读 data.date 永远 undefined；这里原样透出，不生成任何日期。
     trade_date = flow_data.get("date") or ""
+    scope_label = _market_flow_scope_label(flow_data)
+    title = f"{scope_label}（{trade_date}）" if trade_date else scope_label
     return {
-        "title": f"全市资金流向（{trade_date}）" if trade_date else "全市资金流向",
+        "title": title,
+        # 口径：不是"全市资金"，只覆盖配置的指数；缺失时如实写部分合计。
+        "total_label": scope_label,
+        "total_scope": "configured_indices",
+        "configured_index_coverage": flow_data.get("configured_index_coverage") or "unknown",
+        "full_market_coverage": "unknown",
+        "missing_indices": list(flow_data.get("missing_indices") or []),
         "date": trade_date,
         "main_force": flow_data.get("main_force", 0),
         "index_name": flow_data.get("index_name", "上证指数"),
