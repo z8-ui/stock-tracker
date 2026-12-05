@@ -519,9 +519,56 @@ def c26():
           "15:00:00": ["已收盘", "closed", False, False]}, actual)
 
 
+def c27():
+    """schema 带首尾空白/换行的字符串必须拒绝（不允许 strip 后接受）。"""
+    actual = {}
+    for bad in (" 2 ", "2 ", " 2", "\t2", "2\n"):
+        cal = _load(schema=bad)
+        actual[repr(bad)] = [cal["status"], cal["detail"], bool(cal["trusted"])]
+    actual['"2"'] = [(_c := _load(schema="2"))["status"], _c["schema"],
+                     bool(_c["trusted"])]
+    emit("C27", {"schema": ["' 2 '", "'2 '", "' 2'", "'\\t2'", "'2\\n'"], "clean": '"2"'},
+         dict({k: ["invalid", "schema_unsupported", False]
+               for k in list(actual)[:-1]}, **{'"2"': ["ok", 2, True]}), actual)
+
+
+def c28():
+    """years/year 带首尾空白必须拒绝；v1 显式 year 同理。"""
+    actual = {}
+    for bad in ([" 2026 "], ["2026 "], [" 2026"], ["2026\n"]):
+        cal = _load(years=bad)
+        actual[repr(bad)] = [cal["status"], cal["detail"], bool(cal["trusted"])]
+    v1 = mc.load_calendar(_write({"year": " 2026 ", "source": V2_2026["source"],
+                                  "holidays": ["2026-10-01"]}, "v1_ws.json"))
+    actual["v1 year=' 2026 '"] = [v1["status"], v1["detail"], bool(v1["trusted"])]
+    emit("C28", {"years": ["[' 2026 ']", "['2026 ']", "[' 2026']"], "v1_year": "' 2026 '"},
+         {k: ["invalid", "years_invalid", False] for k in actual}, actual)
+
+
+def c29():
+    """合法+非法年份混合：整体 invalid/untrusted，不能挑出合法项继续用。"""
+    actual = {}
+    for bad in ([2026, 2026.9], [2026, True], [2026, "26"]):
+        cal = _load(years=bad)
+        actual[repr(bad)] = [cal["status"], cal["detail"], bool(cal["trusted"]),
+                             list(cal.get("years") or [])]
+    v1 = mc.load_calendar(_write({"year": 2026, "years": [2026, 2026.9],
+                                  "source": V2_2026["source"],
+                                  "holidays": ["2026-10-01"]}, "v1_mix.json"))
+    actual["v1 year+years 混合"] = [v1["status"], v1["detail"], bool(v1["trusted"]),
+                                   list(v1.get("years") or [])]
+    ok = _load(years=[2026, "2027"],
+               coverage={"start": "2026-01-01", "end": "2027-12-31"})
+    actual["[2026,'2027']"] = [ok["status"], ok["years"], bool(ok["trusted"])]
+    emit("C29", {"years": ["[2026,2026.9]", "[2026,true]", "[2026,'26']"]},
+         dict({k: ["invalid", "years_invalid", False, []]
+               for k in list(actual)[:-1]},
+              **{"[2026,'2027']": ["ok", [2026, 2027], True]}), actual)
+
+
 CASES = [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10,
          c11, c12, c13, c14, c15, c16, c17, c18, c19, c20,
-         c21, c22, c23, c24, c25, c26]
+         c21, c22, c23, c24, c25, c26, c27, c28, c29]
 
 if __name__ == "__main__":
     if "--state" in sys.argv:

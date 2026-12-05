@@ -83,8 +83,8 @@ _S_1300 = _M_1300 * 60
 _S_1457 = _M_1457 * 60
 _S_1500 = _M_1500 * 60
 
-_YEAR_RE = re.compile(r"^[0-9]{4}$")
-_SMALL_INT_RE = re.compile(r"^[0-9]{1,3}$")
+_YEAR_RE = re.compile(r"[0-9]{4}")
+_SMALL_INT_RE = re.compile(r"[0-9]{1,3}")
 
 
 # ------------------------------------------------------------------
@@ -168,33 +168,32 @@ def _parse_days(items, problems=None, field="holidays"):
 
 
 def _strict_int(raw):
-    """严格的“整数版本号”：拒绝 bool、浮点、带小数点/空白的数字串。
+    """严格的“整数版本号”：拒绝 bool、浮点、带小数点**或首尾空白**的数字串。
 
-    `schema=2.9`、`schema=true` 这类值以前会被 int() 静默截断成 2/1，
-    等于用错版本去解释文件；这里一律返回 None 交给调用方判 invalid。
+    `schema=2.9`、`schema=true`、`schema=" 2 "` 这类值以前会被 int()/strip()
+    静默接受或截断，等于用错版本去解释文件；这里一律返回 None 交给调用方判
+    invalid。不做 strip：`" 2 "` 不是规范表达，接受它等于把写错的配置当合法。
     """
     if isinstance(raw, bool):
         return None
     if isinstance(raw, int):
         return raw
-    if isinstance(raw, str):
-        s = raw.strip()
-        if _SMALL_INT_RE.fullmatch(s):
-            return int(s)
+    if isinstance(raw, str) and _SMALL_INT_RE.fullmatch(raw):
+        return int(raw)
     return None
 
 
 def _strict_year(x):
-    """年份只接受 int 或规范的四位数字字符串；bool/浮点/其它字符串一律非法。"""
+    """年份只接受 int 或规范的四位 ASCII 数字字符串。
+
+    bool / 浮点 / 带小数 / 首尾空白 / 非 ASCII 数字一律非法，不做 strip。
+    """
     if isinstance(x, bool):
         return None
     if isinstance(x, int):
         y = x
-    elif isinstance(x, str):
-        s = x.strip()
-        if not _YEAR_RE.fullmatch(s):
-            return None
-        y = int(s)
+    elif isinstance(x, str) and _YEAR_RE.fullmatch(x):
+        y = int(x)
     else:
         return None
     return y if 1990 <= y <= 2100 else None
@@ -390,23 +389,22 @@ def load_calendar(path=None):
 
     # ---- years / coverage ----
     years, bad_years = _parse_years(raw.get("years"), problems)
+    if schema == 1 and raw.get("year") is not None:
+        # v1 兼容：year 与 years 只要显式写了就都要检查，非法项一律 fail-closed；
+        # 只有完全不写 year/years 时，才允许从已有日期反推覆盖年份。
+        v1_years, v1_bad = _parse_years(raw.get("year"), problems)
+        bad_years += v1_bad
+        if not years:
+            years = v1_years
+    if bad_years:
+        # 混合列表（[2026, 2026.9]）删掉非法项继续 trusted ＝ 掩盖配置错误
+        return _fail(cal, "invalid", "years_invalid",
+                     "日历 years/year 含 %d 个非法年份，拒绝把错误配置标记为可信"
+                     % bad_years)
     if not years and schema == 1:
-        # v1 兼容：优先用 year；year 缺失时只能从已有日期反推覆盖年份。
-        # 显式写了非法 year（如 2026.9）不再回退反推 —— 那是"用错配置继续跑"。
-        if raw.get("year") is not None:
-            years, bad_year = _parse_years(raw.get("year"), problems)
-            bad_years += bad_year
-            if not years:
-                return _fail(cal, "invalid", "years_invalid",
-                             "v1 日历 year=%r 不是合法整数年份" % (raw.get("year"),))
-        else:
-            years = sorted({d.year for d in (cal["holidays"] | cal["extra"])})
-            if not years:
-                return _fail(cal, "invalid", "years_missing",
-                             "v1 日历缺少 year，且无法从日期反推覆盖年份")
+        years = sorted({d.year for d in (cal["holidays"] | cal["extra"])})
     if not years:
-        detail = "years_invalid" if bad_years else "years_missing"
-        return _fail(cal, "invalid", detail,
+        return _fail(cal, "invalid", "years_missing",
                      "schema=2 的日历必须声明非空且为整数的 years")
     cal["years"] = years
 

@@ -679,5 +679,76 @@ class TestSessionBoundaries(CalendarFixture):
         self.assertEqual(self._state(2026, 12, 3, 13, 0, 0)["session"], "afternoon")
 
 
+class TestNoWhitespaceTolerance(CalendarFixture):
+    """C27/C28/C29：不做 strip、混合年份整体 fail-closed（调真实 load_calendar）。"""
+
+    def test_C27_schema_with_whitespace_rejected(self):
+        for bad in (" 2 ", "2 ", " 2", "\t2", "2\n"):
+            cal = mc.load_calendar(
+                self.write(dict(V2_2026, schema=bad),
+                           name="ws_schema_%d.json" % len(bad)))
+            self.assertEqual(cal["status"], "invalid", repr(bad))
+            self.assertEqual(cal["detail"], "schema_unsupported", repr(bad))
+            self.assertFalse(cal["trusted"], repr(bad))
+            self.assertIsNone(mc.trading_day_status("2026-10-08", cal)[0], repr(bad))
+
+    def test_C27b_clean_schema_string_still_accepted(self):
+        cal = mc.load_calendar(self.write(dict(V2_2026, schema="2"), name="clean_schema.json"))
+        self.assertEqual(cal["status"], "ok")
+        self.assertEqual(cal["schema"], 2)
+
+    def test_C28_years_with_whitespace_rejected(self):
+        for bad in ([" 2026 "], ["2026 "], [" 2026"], ["2026\n"]):
+            cal = mc.load_calendar(
+                self.write(dict(V2_2026, years=bad),
+                           name="ws_years_%d.json" % len(bad)))
+            self.assertEqual(cal["status"], "invalid", repr(bad))
+            self.assertEqual(cal["detail"], "years_invalid", repr(bad))
+            self.assertFalse(cal["trusted"], repr(bad))
+
+    def test_C28b_v1_year_with_whitespace_rejected(self):
+        v1 = {"year": " 2026 ", "source": V2_2026["source"],
+              "holidays": ["2026-10-01"]}
+        cal = mc.load_calendar(self.write(v1, name="v1_ws_year.json"))
+        self.assertEqual(cal["status"], "invalid")
+        self.assertEqual(cal["detail"], "years_invalid")
+        self.assertFalse(cal["trusted"])
+
+    def test_C29_mixed_years_are_fail_closed(self):
+        for bad in ([2026, 2026.9], [2026, True], [2026, "26"]):
+            cal = mc.load_calendar(
+                self.write(dict(V2_2026, years=bad),
+                           name="mix_years_%d.json" % len(bad)))
+            self.assertEqual(cal["status"], "invalid", repr(bad))
+            self.assertEqual(cal["detail"], "years_invalid", repr(bad))
+            self.assertFalse(cal["trusted"], repr(bad))
+            # 合法的那个年份不能被"捡出来继续用"
+            self.assertNotIn(2026, cal.get("years") or [], repr(bad))
+
+    def test_C29b_v1_mixed_years_are_fail_closed(self):
+        v1 = {"year": 2026, "years": [2026, 2026.9],
+              "source": V2_2026["source"], "holidays": ["2026-10-01"]}
+        cal = mc.load_calendar(self.write(v1, name="v1_mix.json"))
+        self.assertEqual(cal["status"], "invalid")
+        self.assertEqual(cal["detail"], "years_invalid")
+        self.assertFalse(cal["trusted"])
+
+    def test_C29c_valid_year_forms_still_ok(self):
+        cal = mc.load_calendar(self.write(dict(V2_2026), name="ok2026.json"))
+        self.assertEqual((cal["status"], cal["years"]), ("ok", [2026]))
+        cal = mc.load_calendar(self.write(
+            dict(V2_2026, years=[2026, "2027"],
+                 coverage={"start": "2026-01-01", "end": "2027-12-31"}),
+            name="ok2027.json"))
+        self.assertEqual((cal["status"], cal["years"]), ("ok", [2026, 2027]))
+        v1 = {"year": 2026, "source": V2_2026["source"], "holidays": ["2026-10-01"]}
+        cal = mc.load_calendar(self.write(v1, name="v1_ok.json"))
+        self.assertEqual((cal["status"], cal["years"]), ("ok", [2026]))
+        # 重复年份去重规则不变
+        cal = mc.load_calendar(self.write(dict(V2_2026, years=[2026, 2026, "2026"]),
+                                         name="dup.json"))
+        self.assertEqual((cal["status"], cal["years"]), ("ok", [2026]))
+
+
 if __name__ == "__main__":
     unittest.main()
