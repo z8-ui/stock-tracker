@@ -100,7 +100,12 @@ class TestMarketStatusIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "cal.json")
             with open(path, "w", encoding="utf-8") as f:
-                json.dump({"holidays": [date.today().isoformat()]}, f)
+                # S5-A：交易状态只认交易所来源的日历；补上 year/source 后，
+                # 这份夹具才是"一份真实的上交所日历"，而不是来源不明的日期表。
+                json.dump({"year": date.today().year,
+                           "source": "上海证券交易所《休市安排》",
+                           "holidays": [date.today().isoformat()]}, f)
+
             old = os.environ.get("MARKET_CALENDAR_FILE")
             os.environ["MARKET_CALENDAR_FILE"] = path
             try:

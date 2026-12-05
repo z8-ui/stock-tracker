@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from policy_notes import get_policy_notes
 from config import STALE_AFTER_SEC, VALUATION_SAFETY_MARGIN
-from market_calendar import load_calendar, is_trading_day
+from market_calendar import load_calendar, is_trading_day, market_state, calendar_state
 
 # V2.1 S1：数据源访问开始走 Provider 体系（目前只搬了腾讯行情）
 from services.data import registry as _providers
@@ -1018,41 +1018,37 @@ def _get(url, params=None, timeout=8):
 
 def _market_status():
     """判断当前 A 股交易状态
-    返回: ('交易中'|'午间休盘'|'已收盘'|'周末休市'|'节假日休市', is_trading)
+    返回: ('交易中'|'集合竞价'|'午间休盘'|'未开盘'|'已收盘'|'周末休市'|'节假日休市'
+           |'交易所特别休市'|'交易状态未知', refreshable)
 
-    2026-11：接入 market_calendar（法定节假日/调休补班）。
-    以前只判周末，国庆/春节期间会把上一交易日的快照当"交易中"返回。
-    没有日历文件时退回只判周末，但 calendar_info() 会明确标记未配置。
+    S5-A 起：
+      - 时间一律按 Asia/Shanghai 计算（`market_calendar.now_shanghai`），
+        不再读服务器本地时区；`TZ=UTC` 的部署不会再把 10:00 判成"已收盘"；
+      - 交易日走三态日历（`trading_day_status`）：日历缺失/损坏/来源未验证/
+        年份未覆盖时返回"交易状态未知"，**不冒充"交易中"或"确认休市"**；
+      - 第二个返回值语义是 **refreshable**（此刻是否允许按 TTL 正常刷新），
+        不是"已确认在交易"。未知时取 True：无法确认休市就按可能开市处理，
+        刷新仍受 TTL / single-flight 约束，既不会每请求打上游，
+        也不会像"确认休市"那样无限期直出旧缓存。
     """
-    now = datetime.now()
-    cal = load_calendar()
-    trading_day, day_reason = is_trading_day(now.date(), cal)
-    if not trading_day:
-        return (day_reason, False)
-    h, m = now.hour, now.minute
-    minutes = h * 60 + m
-    if 9*60+15 <= minutes < 9*60+30:
-        return ("集合竞价", True)
-    if 9*60+30 <= minutes < 11*60+30:
-        return ("交易中", True)
-    if 11*60+30 <= minutes < 13*60:
-        return ("午间休盘", False)
-    if 13*60 <= minutes < 15*60:
-        return ("交易中", True)
-    return ("已收盘", False)
+    state = market_state()
+    return state["status"], state["refreshable"]
 
 
 def calendar_info():
-    """给 /api/health 和测试用：日历配置状态（configured=False 说明节假日判断不完整）。"""
+    """给 /api/health 和测试用：日历配置状态（configured=False 说明不能驱动交易判断）。"""
     cal = load_calendar()
-    return {
+    info = calendar_state(cal=cal)
+    # 旧字段保持原样，新字段只增不改
+    info.update({
         "configured": cal["configured"],
         "source": cal["source"],
         "holidays": len(cal["holidays"]),
         "extra_trading_days": len(cal["extra"]),
         "error": cal["error"],
         "path": os.path.basename(cal["path"]),
-    }
+    })
+    return info
 
 
 def yuan_to_yi(value):

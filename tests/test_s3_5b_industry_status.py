@@ -154,11 +154,18 @@ class Base(unittest.TestCase):
                 ds._LAST_SUCCESS.pop(k, None)
 
     def closed(self):
-        """把时段切成休市：文件缓存优先（生产逻辑，不 mock 业务分支）。"""
-        self._patches[3].stop()
-        self._patches[3] = mock.patch.object(ds, "_market_status",
-                                             return_value=("已收盘", False))
-        self._patches[3].start()
+        """把时段切成休市：文件缓存优先（生产逻辑，不 mock 业务分支）。
+
+        S5-A：原来停的是 `_patches[3]`（_cache_update），却把 [3] 换成
+        market_status 补丁 —— 时段并没有真正切换，而且内层 market_status
+        补丁先于外层 stop，退出后 `d._market_status` 会残留成返回
+        ("交易中", True) 的 Mock，污染后续用例（S5-A C18 因此拿到假状态）。
+        """
+        self._patches[4].stop()
+        p = mock.patch.object(ds, "_market_status", return_value=("已收盘", False))
+        p.start()
+        self._patches[4] = p
+        self.addCleanup(p.stop)
 
     def sync_swr(self):
         """默认把所有后台 SWR 变成同步执行：测试进程里不留活线程。"""

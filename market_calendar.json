@@ -1,8 +1,18 @@
 {
+  "schema": 2,
+  "exchange": "SSE",
+  "timezone": "Asia/Shanghai",
+  "years": [2026],
+  "coverage": {
+    "start": "2026-01-01",
+    "end": "2026-12-31"
+  },
   "year": 2026,
   "source": "上海证券交易所《2026年休市安排》",
   "source_url": "https://www.sse.com.cn/disclosure/dealinstruc/closed/c/c_20251222_10802510.shtml",
-  "note": "仅列工作日休市；周末休市由 is_trading_day 的 weekday 判断处理。上交所通知中未安排周末调休交易，故 extra_trading_days 为空。",
+  "published_at": "2025-12-22",
+  "published_at_basis": "取自 source_url 路径中的日期串 c_20251222，未另行独立核验",
+  "note": "仅覆盖 2026 年。holidays 为工作日休市；周末休市由日历的 weekday 规则处理。上交所通知中未安排周末调休交易，故 special_trading_days 为空。2027 年公告发布前，跨年查询一律 calendar_uncovered，不按工作日推断。extra_trading_days 保留为空数组仅为旧版读取兼容。",
   "holidays": [
     "2026-01-01",
     "2026-01-02",
@@ -24,5 +34,7 @@
     "2026-10-06",
     "2026-10-07"
   ],
+  "special_closures": [],
+  "special_trading_days": [],
   "extra_trading_days": []
 }
