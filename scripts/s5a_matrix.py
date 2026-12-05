@@ -400,8 +400,128 @@ def c20():
                                  mc.trading_day_status(x, cal) for x in days)})
 
 
+def c21():
+    """data_health 三态：未覆盖年份不得输出 is_trading=true / closed=true。"""
+    import data_health as h
+    from datetime import datetime as _dt
+    env_old = os.environ.get("MARKET_CALENDAR_FILE")
+    os.environ["MARKET_CALENDAR_FILE"] = _write(dict(V2_2026), "dh2026.json")
+    old_now = mc.now_shanghai
+    old_cache = h.data_service._CACHE_FILE
+    cache_tmp = tempfile.TemporaryDirectory()
+    h.data_service._CACHE_FILE = os.path.join(cache_tmp.name, "cache.json")
+    try:
+        mc.now_shanghai = lambda: _dt(2027, 1, 4, 10, 0, tzinfo=mc.shanghai_tz())
+        session, trading_day = h._session()
+        m = h.snapshot()["market"]
+        actual = {"session": session, "trading_day": trading_day,
+                  "is_trading": m["is_trading"], "closed": m["closed"],
+                  "refreshable": m["refreshable"], "status": m["status"],
+                  "calendar_code": m["calendar_code"],
+                  "last_trading_day": m["last_trading_day"]}
+    finally:
+        mc.now_shanghai = old_now
+        h.data_service._CACHE_FILE = old_cache
+        cache_tmp.cleanup()
+        if env_old is None:
+            os.environ.pop("MARKET_CALENDAR_FILE", None)
+        else:
+            os.environ["MARKET_CALENDAR_FILE"] = env_old
+    emit("C21", {"calendar": "2026 only", "now": "2027-01-04T10:00+08:00"},
+         {"session": "交易状态未知", "trading_day": None, "is_trading": None,
+          "closed": False, "refreshable": True, "status": "交易状态未知",
+          "calendar_code": "calendar_uncovered:2027", "last_trading_day": None},
+         actual)
+
+
+def c22():
+    """未覆盖年份的最近交易日本人：返回 None + 原因，不再按星期几猜。"""
+    import data_health as h
+    from datetime import date as _date
+    env_old = os.environ.get("MARKET_CALENDAR_FILE")
+    os.environ["MARKET_CALENDAR_FILE"] = _write(dict(V2_2026), "lt2026.json")
+    try:
+        info = h._last_trading_day_info(_date(2027, 1, 4))
+        actual = {"date": info["date"].isoformat() if info["date"] else None,
+                  "code": info["code"],
+                  "legacy": h._last_trading_day(_date(2027, 1, 4)),
+                  "in_2026": h._last_trading_day(_date(2026, 10, 1))}
+    finally:
+        if env_old is None:
+            os.environ.pop("MARKET_CALENDAR_FILE", None)
+        else:
+            os.environ["MARKET_CALENDAR_FILE"] = env_old
+    emit("C22", {"today": "2027-01-04"},
+         {"date": None, "code": "calendar_uncovered:2027",
+          "legacy": None, "in_2026": "20260930"}, actual)
+
+
+def c23():
+    """schema 非法类型：bool / 浮点 / 带小数点字符串都必须 invalid。"""
+    actual = {}
+    for bad in (2.9, True, "2.0", 3):
+        cal = _load(schema=bad)
+        actual[repr(bad)] = [cal["status"], cal["detail"], bool(cal["trusted"])]
+    emit("C23", {"schema": ["2.9", "true", "\"2.0\"", "3"]},
+         {k: ["invalid", "schema_unsupported", False] for k in actual}, actual)
+
+
+def c24():
+    """years 非法类型：浮点/布尔/两位数字符串都必须 invalid，不得截断成整数。"""
+    actual = {}
+    for bad in ([2026.9], [True], ["26"], [2026.0]):
+        cal = _load(years=bad)
+        actual[repr(bad)] = [cal["status"], cal["detail"], bool(cal["trusted"])]
+    v1 = mc.load_calendar(_write({"year": 2026.9, "source": V2_2026["source"],
+                                  "holidays": ["2026-10-01"]}, "v1_bad_year.json"))
+    actual["v1 year=2026.9"] = [v1["status"], v1["detail"], bool(v1["trusted"])]
+    emit("C24", {"years": ["[2026.9]", "[true]", "['26']", "[2026.0]"]},
+         {k: ["invalid", "years_invalid", False] for k in actual}, actual)
+
+
+def c25():
+    """09:25 开盘集合竞价结束边界：秒级切换，refreshable 与 in_session 独立。"""
+    from datetime import datetime as _dt
+    cal = _load()
+    def st(hh, mm, ss):
+        s = mc.market_state(now=_dt(2026, 12, 3, hh, mm, ss), cal=cal)
+        return [s["status"], s["session"], s["in_session"], s["refreshable"]]
+    actual = {"09:14:59": st(9, 14, 59), "09:15:00": st(9, 15, 0),
+              "09:24:59": st(9, 24, 59), "09:25:00": st(9, 25, 0),
+              "09:29:59": st(9, 29, 59), "09:30:00": st(9, 30, 0)}
+    emit("C25", {"date": "2026-12-03"},
+         {"09:14:59": ["未开盘", "pre_open", False, False],
+          "09:15:00": ["开盘集合竞价", "opening_auction", True, True],
+          "09:24:59": ["开盘集合竞价", "opening_auction", True, True],
+          "09:25:00": ["待连续竞价", "pre_continuous", False, True],
+          "09:29:59": ["待连续竞价", "pre_continuous", False, True],
+          "09:30:00": ["交易中", "morning", True, True]}, actual)
+
+
+def c26():
+    """14:57 收盘集合竞价边界 + 午休边界回归。"""
+    from datetime import datetime as _dt
+    cal = _load()
+    def st(hh, mm, ss):
+        s = mc.market_state(now=_dt(2026, 12, 3, hh, mm, ss), cal=cal)
+        return [s["status"], s["session"], s["in_session"], s["refreshable"]]
+    actual = {"11:29:59": st(11, 29, 59), "11:30:00": st(11, 30, 0),
+              "13:00:00": st(13, 0, 0), "14:56:59": st(14, 56, 59),
+              "14:57:00": st(14, 57, 0), "14:59:59": st(14, 59, 59),
+              "15:00:00": st(15, 0, 0)}
+    emit("C26", {"date": "2026-12-03"},
+         {"11:29:59": ["交易中", "morning", True, True],
+          "11:30:00": ["午间休盘", "lunch", False, False],
+          "13:00:00": ["交易中", "afternoon", True, True],
+          "14:56:59": ["交易中", "afternoon", True, True],
+          "14:57:00": ["收盘集合竞价", "closing_auction", True, True],
+          "14:59:59": ["收盘集合竞价", "closing_auction", True, True],
+          "15:00:00": ["已收盘", "closed", False, False]}, actual)
+
+
 CASES = [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10,
-         c11, c12, c13, c14, c15, c16, c17, c18, c19, c20]
+         c11, c12, c13, c14, c15, c16, c17, c18, c19, c20,
+         c21, c22, c23, c24, c25, c26]
 
 if __name__ == "__main__":
     if "--state" in sys.argv:

@@ -47,6 +47,7 @@ v1（历史文件，仍兼容）：
 
 import json
 import os
+import re
 import time as _time
 from datetime import date, datetime, timedelta, timezone as _timezone
 
@@ -63,12 +64,27 @@ SUPPORTED_EXCHANGES = ("SSE",)
 SUPPORTED_SCHEMAS = (1, 2)
 _SSE_HINTS = ("上海证券交易所", "上交所", "SSE")
 
-# 交易时段（分钟，自 00:00 起算）
+# 交易时段（秒，自 00:00 起算）。2026-07-06 起上交所规则：
+#   09:15–09:25 开盘集合竞价 / 09:25–09:30 待连续竞价（只撮合、无连续成交）
+#   09:30–11:30、13:00–14:57 连续竞价 / 14:57–15:00 收盘集合竞价
 _M_0915 = 9 * 60 + 15
+_M_0925 = 9 * 60 + 25
 _M_0930 = 9 * 60 + 30
 _M_1130 = 11 * 60 + 30
 _M_1300 = 13 * 60
+_M_1457 = 14 * 60 + 57
 _M_1500 = 15 * 60
+
+_S_0915 = _M_0915 * 60
+_S_0925 = _M_0925 * 60
+_S_0930 = _M_0930 * 60
+_S_1130 = _M_1130 * 60
+_S_1300 = _M_1300 * 60
+_S_1457 = _M_1457 * 60
+_S_1500 = _M_1500 * 60
+
+_YEAR_RE = re.compile(r"^[0-9]{4}$")
+_SMALL_INT_RE = re.compile(r"^[0-9]{1,3}$")
 
 
 # ------------------------------------------------------------------
@@ -151,29 +167,62 @@ def _parse_days(items, problems=None, field="holidays"):
     return out
 
 
+def _strict_int(raw):
+    """严格的“整数版本号”：拒绝 bool、浮点、带小数点/空白的数字串。
+
+    `schema=2.9`、`schema=true` 这类值以前会被 int() 静默截断成 2/1，
+    等于用错版本去解释文件；这里一律返回 None 交给调用方判 invalid。
+    """
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if _SMALL_INT_RE.fullmatch(s):
+            return int(s)
+    return None
+
+
+def _strict_year(x):
+    """年份只接受 int 或规范的四位数字字符串；bool/浮点/其它字符串一律非法。"""
+    if isinstance(x, bool):
+        return None
+    if isinstance(x, int):
+        y = x
+    elif isinstance(x, str):
+        s = x.strip()
+        if not _YEAR_RE.fullmatch(s):
+            return None
+        y = int(s)
+    else:
+        return None
+    return y if 1990 <= y <= 2100 else None
+
+
 def _parse_years(raw, problems):
+    """返回 (升序年份列表, 非法条目数)。
+
+    非法条目不会被 int() 截断成“看起来合法”的年份（2026.9 → 2026 是造数据），
+    而是计入 bad 数，由调用方决定 detail（years_invalid / years_missing）。
+    """
+    out, bad = set(), 0
     if raw is None:
-        return []
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        raw = [raw]
+        return [], 0
     if not isinstance(raw, (list, tuple, set)):
-        problems.append("years 不是列表")
-        return []
-    out = set()
+        if isinstance(raw, (int, str)) and not isinstance(raw, bool):
+            raw = [raw]
+        else:
+            problems.append("years 不是列表")
+            return [], 1
     for x in raw:
-        if isinstance(x, bool):
+        y = _strict_year(x)
+        if y is None:
             problems.append("years 含非法年份：%r" % (x,))
-            continue
-        try:
-            y = int(x)
-        except (TypeError, ValueError):
-            problems.append("years 含非法年份：%r" % (x,))
-            continue
-        if not (1990 <= y <= 2100):
-            problems.append("years 含越界年份：%r" % (x,))
+            bad += 1
             continue
         out.add(y)
-    return sorted(out)
+    return sorted(out), bad
 
 
 def _parse_coverage(raw, problems):
@@ -280,11 +329,11 @@ def load_calendar(path=None):
     if schema_raw is None:
         schema = 1                       # v1：没有 schema 字段
     else:
-        try:
-            schema = int(schema_raw)
-        except (TypeError, ValueError):
+        schema = _strict_int(schema_raw)  # 拒绝 bool / 2.9 / "2.0"
+        if schema is None:
             return _fail(cal, "invalid", "schema_unsupported",
-                         "日历 schema=%r 无法识别" % (schema_raw,))
+                         "日历 schema=%r 不是合法整数版本（拒绝 bool/浮点/带小数点的字符串）"
+                         % (schema_raw,))
         if schema not in SUPPORTED_SCHEMAS:
             return _fail(cal, "invalid", "schema_unsupported",
                          "日历 schema=%r 不受支持（支持 1/2）" % (schema_raw,))
@@ -340,18 +389,25 @@ def load_calendar(path=None):
         return _fail(cal, "invalid", "no_valid_dates", "日历文件存在但没有有效日期")
 
     # ---- years / coverage ----
-    years = _parse_years(raw.get("years"), problems)
+    years, bad_years = _parse_years(raw.get("years"), problems)
     if not years and schema == 1:
-        # v1 兼容：优先用 year，缺省时只能从已有日期反推覆盖年份
-        years = _parse_years(raw.get("year"), problems)
-        if not years:
+        # v1 兼容：优先用 year；year 缺失时只能从已有日期反推覆盖年份。
+        # 显式写了非法 year（如 2026.9）不再回退反推 —— 那是"用错配置继续跑"。
+        if raw.get("year") is not None:
+            years, bad_year = _parse_years(raw.get("year"), problems)
+            bad_years += bad_year
+            if not years:
+                return _fail(cal, "invalid", "years_invalid",
+                             "v1 日历 year=%r 不是合法整数年份" % (raw.get("year"),))
+        else:
             years = sorted({d.year for d in (cal["holidays"] | cal["extra"])})
-        if not years:
-            return _fail(cal, "invalid", "years_missing",
-                         "v1 日历缺少 year，且无法从日期反推覆盖年份")
+            if not years:
+                return _fail(cal, "invalid", "years_missing",
+                             "v1 日历缺少 year，且无法从日期反推覆盖年份")
     if not years:
-        return _fail(cal, "invalid", "years_missing",
-                     "schema=2 的日历必须声明非空 years")
+        detail = "years_invalid" if bad_years else "years_missing"
+        return _fail(cal, "invalid", detail,
+                     "schema=2 的日历必须声明非空且为整数的 years")
     cal["years"] = years
 
     start, end = _parse_coverage(raw.get("coverage"), problems)
@@ -509,8 +565,8 @@ def last_trading_day(day=None, cal=None, lookback=45):
 
 
 def session_of(now=None, cal=None):
-    """当前时段：pre_open / auction / morning / lunch / afternoon / closed /
-    non_trading / unknown。"""
+    """当前时段：pre_open / opening_auction / pre_continuous / morning / lunch /
+    afternoon / closing_auction / closed / non_trading / unknown。"""
     return market_state(now, cal)["session"]
 
 
@@ -518,8 +574,11 @@ def market_state(now=None, cal=None):
     """交易状态（三态感知）。返回 dict，不抛异常。
 
     关键字段：
-      status         展示文案：交易中/午间休盘/集合竞价/未开盘/已收盘/
-                     周末休市/节假日休市/交易所特别休市/交易状态未知
+      status         展示文案：交易中/开盘集合竞价/待连续竞价/收盘集合竞价/
+                     午间休盘/未开盘/已收盘/周末休市/节假日休市/
+                     交易所特别休市/交易状态未知
+      session        时段代码：pre_open/opening_auction/pre_continuous/morning/
+                     lunch/afternoon/closing_auction/closed/non_trading/unknown
       trading_day    True / False / None
       in_session     是否确认处于集合竞价或连续竞价（None 时恒 False）
       refreshable    是否允许按 TTL 正常刷新缓存。None（无法确认）时为 True：
@@ -553,17 +612,27 @@ def market_state(now=None, cal=None):
         out["refreshable"] = False
         return out
 
-    minutes = n.hour * 60 + n.minute
-    if minutes < _M_0915:
+    sec = n.hour * 3600 + n.minute * 60 + n.second
+    if sec < _S_0915:
         out.update(status="未开盘", session="pre_open", refreshable=False)
-    elif minutes < _M_0930:
-        out.update(status="集合竞价", session="auction", refreshable=True, in_session=True)
-    elif minutes < _M_1130:
+    elif sec < _S_0925:
+        # 2026-07-06 起：09:15–09:25 开盘集合竞价（可撤单，价格在动）
+        out.update(status="开盘集合竞价", session="opening_auction",
+                   refreshable=True, in_session=True)
+    elif sec < _S_0930:
+        # 09:25–09:30 只做开盘撮合，没有连续成交 —— 不冒充"集合竞价进行中"
+        out.update(status="待连续竞价", session="pre_continuous",
+                   refreshable=True, in_session=False)
+    elif sec < _S_1130:
         out.update(status="交易中", session="morning", refreshable=True, in_session=True)
-    elif minutes < _M_1300:
+    elif sec < _S_1300:
         out.update(status="午间休盘", session="lunch", refreshable=False)
-    elif minutes < _M_1500:
+    elif sec < _S_1457:
         out.update(status="交易中", session="afternoon", refreshable=True, in_session=True)
+    elif sec < _S_1500:
+        # 14:57–15:00 收盘集合竞价
+        out.update(status="收盘集合竞价", session="closing_auction",
+                   refreshable=True, in_session=True)
     else:
         out.update(status="已收盘", session="closed", refreshable=False)
     return out

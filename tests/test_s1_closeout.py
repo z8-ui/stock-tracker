@@ -71,6 +71,21 @@ class Base(unittest.TestCase):
 
     SESSION = ("周末休市", False)
 
+    def _state(self, session_tuple=None):
+        """把旧的 (状态文案, bool) 夹具映射成 market_state() 的三态 dict。
+
+        S5-A-r2：data_health 不再读 `_market_status()` 的布尔值（那里是 refreshable），
+        三态必须从 `market_state()` 拿；夹具同步改成打桩 `data_health._market_state`。
+        """
+        status, trading = session_tuple or self.SESSION
+        return {
+            "status": status, "session": "morning" if trading else "non_trading",
+            "trading_day": bool(trading), "in_session": bool(trading),
+            "refreshable": bool(trading), "calendar_status": "ok",
+            "calendar_code": "", "calendar_detail": "", "calendar_trusted": True,
+            "timezone": "Asia/Shanghai", "now": "",
+        }
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self._cache = d._CACHE_FILE
@@ -81,6 +96,9 @@ class Base(unittest.TestCase):
         with d._CACHE_LOCK:
             d._IN_FLIGHT.clear()
         d._market_status = lambda: self.SESSION
+        self._patch_ms = mock.patch.object(data_health, "_market_state",
+                                           side_effect=self._state)
+        self._patch_ms.start()
         telemetry.reset()
         with d._CACHE_STATS_LOCK:
             for k in d.CACHE_STATS:
@@ -99,6 +117,7 @@ class Base(unittest.TestCase):
             d.SOURCE_STATS.clear()
             d.SOURCE_STATS.update(getattr(self, "_saved_sources", {}))
         self._patch_lt.stop()
+        self._patch_ms.stop()
         d._CACHE_FILE = self._cache
         d._market_status = self._status
         d._IN_MEMORY_CACHE.clear()

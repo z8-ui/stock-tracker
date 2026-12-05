@@ -466,5 +466,218 @@ class TestBundledCalendar(unittest.TestCase):
                              mc.trading_day_status(day, cal), day)
 
 
+# ----------------------------------------------------------------------
+#  D. r2 追加：data_health 三态 / 严格校验 / 时段边界（C21–C26）
+# ----------------------------------------------------------------------
+class TestDataHealthTriState(CalendarFixture):
+    """C21/C22：data_health 不得把 unknown 当成"在交易"或"休市"。"""
+
+    def setUp(self):
+        super().setUp()
+        import data_service as d
+        self.d = d
+        self._old_env = os.environ.get("MARKET_CALENDAR_FILE")
+        self._old_now = mc.now_shanghai
+        self._old_cache_file = d._CACHE_FILE
+        self._cache_tmp = tempfile.TemporaryDirectory()
+        d._CACHE_FILE = os.path.join(self._cache_tmp.name, "cache.json")
+        os.environ["MARKET_CALENDAR_FILE"] = self.write(V2_2026)
+
+    def tearDown(self):
+        self.d._CACHE_FILE = self._old_cache_file
+        mc.now_shanghai = self._old_now
+        if self._old_env is None:
+            os.environ.pop("MARKET_CALENDAR_FILE", None)
+        else:
+            os.environ["MARKET_CALENDAR_FILE"] = self._old_env
+        self._cache_tmp.cleanup()
+        super().tearDown()
+
+    def _pin_now(self, dt):
+        mc.now_shanghai = lambda: dt.replace(tzinfo=mc.shanghai_tz())
+
+    def test_C21_data_health_unknown_is_not_trading(self):
+        import data_health as h
+        from datetime import datetime as _dt
+        self._pin_now(_dt(2027, 1, 4, 10, 0))     # 2027 未覆盖
+
+        session, trading_day = h._session()
+        self.assertEqual(session, "交易状态未知")
+        self.assertIsNone(trading_day, "data_health 内部必须保留三态 None")
+
+        snap = h.snapshot()
+        market = snap["market"]
+        self.assertIsNone(market["is_trading"], "未知时不得输出 true")
+        self.assertFalse(market["closed"], "未知时不得说成休市")
+        self.assertTrue(market["refreshable"])
+        self.assertEqual(market["status"], "交易状态未知")
+        self.assertEqual(market["calendar_code"], "calendar_uncovered:2027")
+        self.assertIsNone(market["last_trading_day"], "未覆盖年份不得给出猜测的交易日")
+        self.assertEqual(market["last_trading_day_code"], "calendar_uncovered:2027")
+
+        # 行级：不能出现"休市"口径，也不能声称在交易
+        for row in snap["rows"]:
+            self.assertNotIn("周末休市", row["detail"], row["module"])
+            self.assertNotIn("展示最近交易日收盘数据", row["detail"], row["module"])
+        by_module = {r["module"]: r for r in snap["rows"]}
+        self.assertIn("交易状态未知", by_module["市场资金"]["detail"])
+
+        # 外部数据源行：进程内可能已有别的用例留下的统计，显式打空统计才测得到"未调用"分支
+        from unittest import mock
+        with mock.patch.object(h.data_service, "source_stats", return_value={}), \
+                mock.patch.object(h.data_service, "provider_stats", return_value={}):
+            src = h._sources_row()
+        self.assertIn("交易状态未知", src["detail"])
+        self.assertNotIn("休市", src["detail"])
+        self.assertTrue(src["ok"], "未知不等于失败，不能把整行标红")
+
+        # /api/data-health 的实际输出（不是只测 market_state）
+        from flask import Flask
+        import routes
+        app = Flask(__name__)
+        app.register_blueprint(routes.bp)
+        resp = app.test_client().get("/api/data-health")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()["data"]["market"]
+        self.assertIsNone(body["is_trading"])
+        self.assertFalse(body["closed"])
+        self.assertTrue(body["refreshable"])
+        self.assertEqual(body["status"], "交易状态未知")
+        self.assertEqual(body["calendar_code"], "calendar_uncovered:2027")
+        self.assertIsNone(body["last_trading_day"])
+
+    def test_C21b_confirmed_sessions_still_true_or_false(self):
+        import data_health as h
+        from datetime import datetime as _dt
+        self._pin_now(_dt(2026, 12, 3, 10, 30))   # 周四上午
+        self.assertEqual(h._session(), ("交易中", True))
+        self.assertIs(h.snapshot()["market"]["is_trading"], True)
+
+        import json as _json
+        path = os.path.join(self.tmp.name, "holiday.json")
+        with open(path, "w", encoding="utf-8") as f:
+            _json.dump(dict(V2_2026, holidays=["2026-12-03"]), f)
+        os.environ["MARKET_CALENDAR_FILE"] = path
+        self.assertEqual(h._session(), ("节假日休市", False))
+        market = h.snapshot()["market"]
+        self.assertIs(market["is_trading"], False)
+        self.assertTrue(market["closed"])
+
+    def test_C22_last_trading_day_not_guessed(self):
+        import data_health as h
+        from datetime import date as _date
+
+        info = h._last_trading_day_info(_date(2027, 1, 4))
+        self.assertIsNone(info["date"])
+        self.assertEqual(info["code"], "calendar_uncovered:2027")
+        self.assertIsNone(h._last_trading_day(_date(2027, 1, 4)))
+
+        # 覆盖内：受控日历里 10-01 是休市，回看到 09-30（周三）
+        self.assertEqual(h._last_trading_day(_date(2026, 10, 1)), "20260930")
+
+    def test_C22b_bundled_calendar_last_trading_day(self):
+        import data_health as h
+        from datetime import date as _date
+        old = os.environ.pop("MARKET_CALENDAR_FILE", None)
+        try:
+            self.assertEqual(h._last_trading_day(_date(2026, 10, 5)), "20260930")
+            self.assertIsNone(h._last_trading_day(_date(2027, 1, 4)))
+        finally:
+            if old is not None:
+                os.environ["MARKET_CALENDAR_FILE"] = old
+
+
+class TestStrictSchemaAndYears(CalendarFixture):
+    """C23/C24：schema 与 years 不允许被 int() 静默截断。"""
+
+    def test_C23_schema_bad_types(self):
+        for bad in (2.9, True, 3, "2.0", "abc", [2]):
+            cal = mc.load_calendar(self.write(dict(V2_2026, schema=bad),
+                                              name="schema_%s.json" % str(bad).replace(".", "_")))
+            self.assertEqual(cal["status"], "invalid", bad)
+            self.assertFalse(cal["trusted"], bad)
+            self.assertEqual(cal["detail"], "schema_unsupported", bad)
+            self.assertIsNone(mc.trading_day_status("2026-10-08", cal)[0], bad)
+
+    def test_C23b_schema_valid_forms(self):
+        for ok in (2, "2"):
+            cal = mc.load_calendar(self.write(dict(V2_2026, schema=ok),
+                                              name="ok_schema_%s.json" % ok))
+            self.assertEqual(cal["status"], "ok", ok)
+            self.assertTrue(cal["trusted"], ok)
+            self.assertEqual(cal["schema"], 2, ok)
+
+    def test_C24_years_bad_types(self):
+        for bad in ([2026.9], [True], ["26"], [2026.0], [None], [{}]):
+            cal = mc.load_calendar(self.write(dict(V2_2026, years=bad),
+                                              name="years_%s.json" % str(bad)[:6].replace(".", "_")))
+            self.assertEqual(cal["status"], "invalid", bad)
+            self.assertEqual(cal["detail"], "years_invalid", bad)
+            self.assertFalse(cal["trusted"], bad)
+
+    def test_C24b_years_valid_forms(self):
+        for ok in ([2026], [2026, "2027"]):
+            coverage = {"start": "2026-01-01", "end": "2027-12-31"}
+            cal = mc.load_calendar(self.write(
+                dict(V2_2026, years=ok, coverage=coverage),
+                name="ok_years_%s.json" % len(ok)))
+            self.assertEqual(cal["status"], "ok", ok)
+            self.assertEqual(cal["years"], [2026, 2027] if len(ok) > 1 else [2026], ok)
+
+    def test_C24c_v1_invalid_year_is_not_backfilled(self):
+        v1 = {"year": 2026.9, "source": "上海证券交易所《2026年休市安排》",
+              "holidays": ["2026-10-01"]}
+        cal = mc.load_calendar(self.write(v1, name="v1_bad_year.json"))
+        self.assertEqual(cal["status"], "invalid")
+        self.assertEqual(cal["detail"], "years_invalid")
+        self.assertFalse(cal["trusted"])
+
+
+class TestSessionBoundaries(CalendarFixture):
+    """C25/C26：2026-07-06 起上交所时段边界（秒级）。"""
+
+    def _state(self, *args):
+        from datetime import datetime as _dt
+        cal = mc.load_calendar(self.write(V2_2026))
+        return mc.market_state(now=_dt(*args), cal=cal)
+
+    def test_C25_opening_auction_boundary(self):
+        s = self._state(2026, 12, 3, 9, 14, 59)
+        self.assertEqual((s["status"], s["session"], s["in_session"]),
+                         ("未开盘", "pre_open", False))
+        s = self._state(2026, 12, 3, 9, 15, 0)
+        self.assertEqual((s["status"], s["session"], s["in_session"]),
+                         ("开盘集合竞价", "opening_auction", True))
+        s = self._state(2026, 12, 3, 9, 24, 59)
+        self.assertEqual(s["session"], "opening_auction")
+        s = self._state(2026, 12, 3, 9, 25, 0)
+        self.assertEqual((s["status"], s["session"], s["in_session"]),
+                         ("待连续竞价", "pre_continuous", False))
+        self.assertTrue(s["refreshable"], "refreshable 与 in_session 独立")
+        s = self._state(2026, 12, 3, 9, 29, 59)
+        self.assertEqual(s["session"], "pre_continuous")
+        s = self._state(2026, 12, 3, 9, 30, 0)
+        self.assertEqual((s["status"], s["session"], s["in_session"]),
+                         ("交易中", "morning", True))
+
+    def test_C26_closing_auction_boundary(self):
+        s = self._state(2026, 12, 3, 14, 56, 59)
+        self.assertEqual((s["status"], s["session"], s["in_session"]),
+                         ("交易中", "afternoon", True))
+        s = self._state(2026, 12, 3, 14, 57, 0)
+        self.assertEqual((s["status"], s["session"], s["in_session"]),
+                         ("收盘集合竞价", "closing_auction", True))
+        self.assertTrue(s["refreshable"])
+        s = self._state(2026, 12, 3, 14, 59, 59)
+        self.assertEqual(s["session"], "closing_auction")
+        s = self._state(2026, 12, 3, 15, 0, 0)
+        self.assertEqual((s["status"], s["session"], s["in_session"]),
+                         ("已收盘", "closed", False))
+        self.assertFalse(s["refreshable"])
+        # 午休边界（回归：不能被收盘集合竞价覆盖）
+        self.assertEqual(self._state(2026, 12, 3, 11, 30, 0)["session"], "lunch")
+        self.assertEqual(self._state(2026, 12, 3, 13, 0, 0)["session"], "afternoon")
+
+
 if __name__ == "__main__":
     unittest.main()
