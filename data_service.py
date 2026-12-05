@@ -7,19 +7,25 @@ import requests
 import hashlib
 import json
 import math
-import random
 import os
+import shutil
+import tempfile
 import time
 import threading
+import contextlib
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from policy_notes import get_policy_notes
-from config import ALLOW_MOCK_FALLBACK, STALE_AFTER_SEC, VALUATION_SAFETY_MARGIN
-from market_calendar import load_calendar, is_trading_day
+from config import STALE_AFTER_SEC, VALUATION_SAFETY_MARGIN
+from market_calendar import load_calendar, is_trading_day, market_state, calendar_state
 
 # V2.1 S1：数据源访问开始走 Provider 体系（目前只搬了腾讯行情）
 from services.data import registry as _providers
+from services.data.providers.eastmoney_industry_pe import F9_SCALE
+# S3-7A：缓存信封 v2 + 参数化缓存键（纯函数层，不反向依赖 data_service）
+from services.data import cache_envelope as _envelope
+from services.data import cache_keys as _cache_keys
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -31,39 +37,226 @@ HEADERS = {
 # ==============================================================
 
 _CACHE_FILE = os.path.join(os.path.dirname(__file__), "_data_cache.json")
+_CACHE_LOCK_TIMEOUT = 2.0          # 秒；多进程文件锁等待上限（超时不写，可观测）
 
-def _load_cache():
-    """从文件加载缓存"""
+# S3-7A P1-C/P1-D：损坏文件只读保护（跨请求生效，只能人工/显式操作解除）
+_CACHE_READ_ONLY = {"reason": "", "detail": "", "at": None, "backup": "", "path": ""}
+
+try:                                # Linux/WSL：真正的进程间文件锁
+    import fcntl as _fcntl
+except ImportError:                 # Windows 原生：不声称 flock 可用，按单进程设计
+    _fcntl = None
+
+
+class CacheCorrupt(Exception):
+    """缓存文件无法解析（写路径必须 fail closed，绝不返回空字典覆盖）。"""
+
+
+class CacheLockTimeout(Exception):
+    """等不到跨进程文件锁：本次不写，记录 lock_timeout。"""
+
+
+def _lock_file_path():
+    return _CACHE_FILE + ".lock"
+
+
+@contextlib.contextmanager
+def _cache_file_lock(timeout=None):
+    """`fcntl.flock` 排他锁，只包读-改-写，不包 Provider 网络请求。
+
+    Windows（无 fcntl）直接降级为进程内锁：单进程/单 worker 部署约束在
+    docs/V2.1_S3_7A_IMPLEMENTATION.md 里写明，不把线程锁冒充成跨进程 single-flight。
+    """
+    if _fcntl is None:
+        yield False
+        return
+    timeout = _CACHE_LOCK_TIMEOUT if timeout is None else timeout
+    fd = os.open(_lock_file_path(), os.O_CREAT | os.O_RDWR, 0o644)
+    deadline = time.time() + timeout
+    try:
+        while True:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise CacheLockTimeout("lock_timeout")
+                time.sleep(0.02)
+        yield True
+    finally:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _cache_readonly_active():
+    """只读闩锁只对“进入只读时那个文件”生效。
+
+    换了缓存文件（测试隔离、运维改路径）时旧闩锁不再适用——否则一次历史损坏
+    会把后续完全无关的新缓存文件也永久锁死。同一路径仍然必须显式解除。
+    """
+    if not _CACHE_READ_ONLY["reason"]:
+        return False
+    try:
+        return os.path.realpath(_CACHE_READ_ONLY.get("path") or "") == os.path.realpath(_CACHE_FILE)
+    except Exception:
+        return False
+
+
+def _enter_cache_readonly(reason, detail=""):
+    """进入只读：先尽力备份 `.corrupt-<UTC>`，备份失败也必须只读。"""
+    if _cache_readonly_active():
+        return
+    backup = ""
+    try:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        backup = "%s.corrupt-%s" % (_CACHE_FILE, stamp)
+        if os.path.exists(_CACHE_FILE):
+            shutil.copy2(_CACHE_FILE, backup)
+    except Exception as exc:
+        _CACHE_READ_ONLY.update({"reason": "backup_failed",
+                                 "detail": "%s;%s" % (detail, exc),
+                                 "at": time.time(), "backup": "",
+                                 "path": os.path.realpath(_CACHE_FILE)})
+        _note_cache_write(False, "backup_failed")
+        return
+    _CACHE_READ_ONLY.update({"reason": reason, "detail": str(detail)[:300],
+                             "at": time.time(), "backup": backup,
+                             "path": os.path.realpath(_CACHE_FILE)})
+
+
+def cache_readonly_state():
+    """给 /api/data-health 与测试：只读状态（enabled=False 表示当前文件可写）。"""
+    state = dict(_CACHE_READ_ONLY)
+    state["enabled"] = _cache_readonly_active()
+    return state
+
+
+def clear_cache_readonly():
+    """显式管理动作（人工恢复后调用）；普通请求永远不自动解除。"""
+    _CACHE_READ_ONLY.update({"reason": "", "detail": "", "at": None,
+                             "backup": "", "path": ""})
+
+
+def _load_cache_strict():
+    """写路径专用：解析失败抛 CacheCorrupt，不把损坏文件当空缓存。"""
     if not os.path.exists(_CACHE_FILE):
         return {}
     try:
         with open(_CACHE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except:
+            data = json.load(f)
+    except (IsADirectoryError, NotADirectoryError):
+        # 路径指向目录/父路径不存在：没有缓存文件可读，不属于“文件损坏”，
+        # 不能因此把进程锁进只读。
+        return {}
+    except (OSError, ValueError) as exc:
+        raise CacheCorrupt(str(exc))
+    if not isinstance(data, dict):
+        raise CacheCorrupt("cache_root_not_object")
+    return data
+
+
+def _load_cache():
+    """从文件加载缓存（读路径）。损坏 → 备份 + 只读，返回空视图但绝不覆盖原文件。"""
+    try:
+        return _load_cache_strict()
+    except CacheCorrupt as exc:
+        _enter_cache_readonly("corrupt_file", str(exc))
         return {}
 
 # 文件缓存锁：RLock 是因为 _cache_update() 内部还会调用 _save_cache()，
 # 同一线程要能重入；同时这把锁也保护 _IN_FLIGHT（见下面 _inflight_*）。
 _CACHE_LOCK = threading.RLock()
 
+# 后台刷新（SWR）线程登记：测试与停机可等待，避免孤儿线程跨用例写缓存
+_BG_THREADS = set()
+_BG_LOCK = threading.Lock()
+
 def _save_cache(cache_dict):
-    """保存整份缓存到文件（临时文件 + 原子替换）。
+    """保存整份缓存到文件（唯一临时文件 + fsync + 原子替换）。
 
     注意：写单 key 请用 _cache_update()。整份覆盖只适合"我已经持有最新全量快照"的场景，
     否则并发下会把别人刚写进去的 key 覆盖掉。
 
     返回 True/False：写盘成功与否必须能被调用方识别（S3-3B r1）。
-    失败时旧文件保持原样（tmp + atomic replace），不会破坏已有合法缓存。
+    失败时旧文件保持原样，不会破坏已有合法缓存。
+
+    S3-7A：临时文件名唯一（`tempfile.mkstemp`），不再共用固定 `.tmp`；
+    写完 flush + fsync 再 `os.replace`，避免多进程争用同一临时路径或半截 JSON。
     """
+    tmp = None
     try:
         with _CACHE_LOCK:
-            tmp = _CACHE_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
+            directory = os.path.dirname(os.path.abspath(_CACHE_FILE)) or "."
+            fd, tmp = tempfile.mkstemp(prefix=".data_cache.", suffix=".tmp",
+                                       dir=directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(cache_dict, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, _CACHE_FILE)
+            tmp = None
+            try:                      # 目录 fsync（加固项，失败不影响本次写入）
+                dfd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
         return True
     except Exception:
         return False
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+# S3-7A：写盘结果可观测（/api/data-health）。不参与业务判断，失败不影响已返回数据。
+_CACHE_WRITE_STATS = {
+    "ok": 0, "failed": 0, "lock_timeout": 0, "write_failed": 0,
+    "unknown_version": 0, "backup_failed": 0, "readonly": 0,
+    "last_reason": "", "last_key": "", "last_at": None,
+}
+
+
+def _note_cache_write(ok, reason="", cache_key=""):
+    try:
+        with _CACHE_LOCK:
+            if ok:
+                _CACHE_WRITE_STATS["ok"] += 1
+                _CACHE_WRITE_STATS["last_reason"] = ""
+            else:
+                _CACHE_WRITE_STATS["failed"] += 1
+                bucket = {
+                    "write_failed": "write_failed",
+                    "unknown_version": "unknown_version",
+                    "backup_failed": "backup_failed",
+                    "lock_timeout": "lock_timeout",
+                }.get(reason)
+                if bucket is None and str(reason).startswith("readonly"):
+                    bucket = "readonly"
+                if bucket:
+                    _CACHE_WRITE_STATS[bucket] += 1
+                _CACHE_WRITE_STATS["last_reason"] = str(reason)[:200]
+            _CACHE_WRITE_STATS["last_key"] = cache_key
+            _CACHE_WRITE_STATS["last_at"] = time.time()
+    except Exception:
+        pass
+
+
+def cache_write_stats():
+    """给 /api/data-health 的快照（进程内计数，重启清零）。"""
+    with _CACHE_LOCK:
+        return dict(_CACHE_WRITE_STATS)
 
 
 def _cache_update(cache_key, data, fetched_at, meta=None, drop_meta=False):
@@ -82,22 +275,149 @@ def _cache_update(cache_key, data, fetched_at, meta=None, drop_meta=False):
         元数据生成失败时必须走这里，否则"新数据 + 旧元数据"可能因内容相同而继续被信任。
       - 返回写盘结果（True/False）。失败时内存可能已更新、磁盘仍是旧数据，
         调用方必须据此把本次响应的完整性降级为 unknown。
+
+    S3-7A（P1-A/P1-B/P1-C）：
+      - 有 `meta` 时写 **v2 信封**（key/params/hash/bind_hash/时间/来源全部绑定），
+        同一事务内写 schema=1 镜像供旧代码回滚读取；
+      - 未知版本/损坏信封原样保留，拒绝覆盖（`unknown_version`）；
+      - 信封构造失败（null 数据、缺抓取时间、Mock、NaN、params 不符）一律
+        **fail closed**：不写数据、不动旧文件，返回 False。
     """
-    with _CACHE_LOCK:
-        cache = _load_cache()
-        cache[cache_key] = {"__data": data, "fetched_at": fetched_at}
-        store = cache.get(_META_NAMESPACE)
-        if not isinstance(store, dict):
-            store = {}
-        if meta is not None:
-            store[cache_key] = meta
-        elif drop_meta:
-            store.pop(cache_key, None)
-        if store:
-            cache[_META_NAMESPACE] = store
-        elif _META_NAMESPACE in cache:
+    if _cache_readonly_active():
+        # 损坏文件/备份失败后：不写内存、不写文件，只返回已有数据或 miss。
+        _note_cache_write(False, "readonly:%s" % _CACHE_READ_ONLY["reason"], cache_key)
+        return False
+    try:
+        with _CACHE_LOCK:
+            with _cache_file_lock():
+                return _cache_update_locked(cache_key, data, fetched_at, meta, drop_meta)
+    except CacheLockTimeout:
+        _note_cache_write(False, "lock_timeout", cache_key)
+        return False
+    except CacheCorrupt as exc:
+        _enter_cache_readonly("corrupt_file", str(exc))
+        _note_cache_write(False, "readonly:corrupt_file", cache_key)
+        return False
+
+
+def _cache_update_locked(cache_key, data, fetched_at, meta=None, drop_meta=False):
+    """读-改-写的临界区（线程锁 + flock 已由调用方持有）。"""
+    cache = _load_cache_strict()
+    allowed, why = _envelope.may_overwrite(cache.get(cache_key))
+    if not allowed:
+        # P1-C：不得自动覆盖未知版本条目；写其他 key 时也必须保留它。
+        _note_cache_write(False, "unknown_version", cache_key)
+        return False
+
+    entry = None
+    mirror = meta
+    if meta is not None:
+        params = _cache_keys.params_for_key(cache_key)
+        try:
+            entry = _envelope.build_entry(
+                cache_key, data, fetched_at,
+                source=(meta or {}).get("source") or "",
+                params=params, meta=meta)
+        except _envelope.EnvelopeError as exc:
+            # 不写新数据，也不删旧镜像：磁盘保持上一份自洽的旧版本。
+            _note_cache_write(False, "envelope:%s" % exc, cache_key)
+            return False
+        mirror = _envelope.build_mirror_v1(entry)
+
+    cache[cache_key] = (entry if entry is not None
+                        else {"__data": data, "fetched_at": fetched_at})
+    store = cache.get(_META_NAMESPACE)
+    if not isinstance(store, dict):
+        store = {}
+    if mirror is not None:
+        store[cache_key] = mirror
+    elif drop_meta:
+        store.pop(cache_key, None)
+    if store:
+        cache[_META_NAMESPACE] = store
+    elif _META_NAMESPACE in cache:
+        cache.pop(_META_NAMESPACE, None)
+    ok = _save_cache(cache)
+    _note_cache_write(ok, "" if ok else "write_failed", cache_key)
+    return ok
+
+
+def _cache_delete_key(cache_key, expected_hash=None, expected_fetched_at=None):
+    """删除单个缓存键的统一事务（S3-7A r2 / P1-A）。
+
+    删除也是"读-改-写"：必须和 `_cache_update()` 使用同一把跨进程文件锁，
+    否则旧快照会抹掉另一个进程刚写入的键（lost update），同键场景还会把
+    另一进程刚写入的合法数据一起删掉。
+
+    保护规则（缺一不可）：
+      1. 只读闩锁生效时拒绝删除；
+      2. `_CACHE_LOCK` + `_cache_file_lock()` 同时持有；
+      3. 锁内重新 `_load_cache_strict()`，绝不复用调用方锁外的快照；
+      4. 只删除与调用方验证过的那一份内容相同的条目（hash / fetched_at）；
+      5. 未知版本、损坏信封、无版本凭据的条目一律保留；
+      6. 数据条目与 schema=1 元数据镜像同一次落盘删除。
+
+    返回 True 仅表示"确实删除且写盘成功"；条目已被更新/不存在/被保护
+    都返回 False，调用方不得把未完成删除报告为成功。
+    """
+    if _cache_readonly_active():
+        _note_cache_write(False, "readonly:%s" % _CACHE_READ_ONLY["reason"], cache_key)
+        return False
+    if expected_hash is None and expected_fetched_at is None:
+        # 没有"本次验证过的版本"可比较：宁可保留，也不做无条件删除。
+        _note_cache_write(False, "delete_unverified", cache_key)
+        return False
+    try:
+        with _CACHE_LOCK:
+            with _cache_file_lock():
+                return _cache_delete_key_locked(cache_key, expected_hash,
+                                                expected_fetched_at)
+    except CacheLockTimeout:
+        _note_cache_write(False, "lock_timeout", cache_key)
+        return False
+    except CacheCorrupt as exc:
+        _enter_cache_readonly("corrupt_file", str(exc))
+        _note_cache_write(False, "readonly:corrupt_file", cache_key)
+        return False
+
+
+def _cache_delete_key_locked(cache_key, expected_hash=None, expected_fetched_at=None):
+    """删除事务临界区（线程锁 + flock 已由调用方持有）。"""
+    cache = _load_cache_strict()
+    raw = cache.get(cache_key)
+    if raw is None:
+        return False                      # 已被删除：没有东西可写，不重写整份文件
+    allowed, why = _envelope.may_overwrite(raw)
+    if not allowed:
+        # 未知版本 / 损坏信封：原样保留，绝不因为一次"清理"就自动删掉。
+        _note_cache_write(False, "unknown_version", cache_key)
+        return False
+    kind = _envelope.classify(raw)
+    if kind in ("v1", "v2"):
+        current_data, current_ts = raw.get("__data"), raw.get("fetched_at")
+    else:
+        current_data, current_ts = raw, None
+    if expected_hash is not None:
+        # 用与旧 `_fingerprint()` 一致的容错 hash：财报里的 inf/NaN 也要能淘汰。
+        if _fingerprint(current_data) != expected_hash:
+            return False                  # 另一进程已写入新数据：保留它
+    if expected_fetched_at is not None:
+        if current_ts is None:
+            return False
+        try:
+            if abs(float(current_ts) - float(expected_fetched_at)) > 1e-6:
+                return False
+        except (TypeError, ValueError):
+            return False
+    cache.pop(cache_key, None)
+    store = cache.get(_META_NAMESPACE)
+    if isinstance(store, dict):
+        store.pop(cache_key, None)
+        if not store:
             cache.pop(_META_NAMESPACE, None)
-        return _save_cache(cache)
+    ok = _save_cache(cache)
+    _note_cache_write(ok, "" if ok else "write_failed", cache_key)
+    return ok
 
 
 # ==============================================================
@@ -193,6 +513,40 @@ def _meta_trust(record, data, fetched_at):
     return "ok"
 
 
+def _v2_meta_view(cache_key, params=None):
+    """把 v2 信封折算成 `data_meta()` 使用的 schema=1 视图（S3-7A P1-A）。
+
+    返回 `(record, status)`：
+
+    * 不是 v2 条目 → `(None, None)`，调用方继续走旧的 `__data_meta__` 镜像路径；
+    * v2 全字段通过 → `(镜像, "ok")`；
+    * 只有时间/来源不一致 → `(镜像, "fetched_at"|"mismatch")`，数据可用但**不得**
+      complete/fresh；
+    * hash/bind/Mock/未知版本 → `(None, "mismatch"|"schema")`，不得沿用任何旧结论。
+    """
+    with _CACHE_LOCK:
+        raw = _load_cache().get(cache_key)
+    if not isinstance(raw, dict) or "__data" not in raw:
+        return None, None
+    if _envelope.classify(raw) != "v2":
+        return None, None
+    if params is None:
+        params = _cache_keys.params_for_key(cache_key)
+    result = _envelope.read_entry(raw, cache_key, params)
+    if result.status == _envelope.READ_OK_V2:
+        return _envelope.build_mirror_v1(raw), "ok"
+    if result.status == _envelope.READ_META_MISMATCH:
+        fields = result.reason.split(",")
+        return _envelope.build_mirror_v1(raw), (
+            "fetched_at" if "fetched_at" in fields else "mismatch")
+    if result.status in (_envelope.READ_UNSUPPORTED_VERSION,
+                         _envelope.READ_CORRUPT_SHAPE):
+        return None, "schema"
+    if result.status == _envelope.READ_PARAMS_MISMATCH:
+        return None, "missing"
+    return None, "mismatch"
+
+
 def data_meta(cache_key, served_from=None, trace=None, data=None):
     """S3-3B：把持久化旁路元数据 + 当前缓存数据合成对外三维度。
 
@@ -219,7 +573,11 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
     record = _meta_record(cache_key)
     served = served_from or "none"
     trace = trace or {}
-    served_data = data if data is not None else persisted
+    # 只有调用方明确传 served_from="none" 才表示“本次确实没有数据”；
+    # 旧调用方不传 served_from 时仍沿用磁盘缓存元信息（兼容）。
+    explicit_none = served_from == "none"
+    served_data = (data if data is not None
+                   else (None if explicit_none else persisted))
     # r2：优先用"本次实际返回的那份数据"的版本（trace["version"]），而不是磁盘条目的时间。
     # 两次读取之间别的请求可能已经更新了缓存：磁盘是 B，本次返回的是 A，
     # 拿 B 的元数据描述 A 就是跨请求错配（GPT 复现）。没有 version 的调用方才退回磁盘时间。
@@ -251,11 +609,28 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
 
     if served_data is None:
         out["rows"] = None
-        out["meta_status"] = "orphan" if record else "missing"
+        # r4：明确“本次无数据”时，不能继续沿用被拒绝磁盘版本的抓取时间。
+        if explicit_none:
+            out["fetched_at"] = None
+            out["fetched_at_iso"] = None
+        # S3-7A：v2 条目被拒绝（hash/bind/Mock/未知版本）时，如实报告原因，
+        # 不能让 orphan/missing 把“这条缓存不可信”说成“没有元数据”。
+        _v2_rec, v2_status = _v2_meta_view(cache_key)
+        if v2_status in ("mismatch", "schema", "fetched_at"):
+            out["meta_status"] = v2_status
+            out["missing"] = {
+                "mismatch": ["meta:hash_mismatch"],
+                "schema": ["meta:schema_unsupported"],
+                "fetched_at": ["meta:fetched_at_mismatch"],
+            }.get(v2_status, [])
+        else:
+            out["meta_status"] = "orphan" if record else "missing"
         if trace.get("fetch_failed"):
             out["fetch_status"] = "failed"      # 本次确实打了上游、并且失败了
         elif trace.get("fetch_empty"):
             out["fetch_status"] = "empty"       # 接口成功，但确实没有数据（≠ 接口挂了）
+        elif trace.get("fetch_not_attempted"):
+            out["fetch_status"] = "not_attempted"  # 等待他人刷新/冷却期内拒绝，自己没打上游
         return out
 
     out["data_hash"] = _fingerprint(served_data)
@@ -273,6 +648,14 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
         return out
 
     status = _meta_trust(record, served_data, version)
+    # S3-7A：v2 是唯一真源；只有“纯时间/来源不一致”才允许降级，其余一律不可信。
+    v2_record, v2_status = _v2_meta_view(cache_key)
+    if v2_record is not None:
+        record = v2_record
+    if v2_status is not None:
+        status = "ok" if v2_status == "ok" else v2_status
+        if status == "ok":
+            status = _meta_trust(record, served_data, version)
     if status != "ok":
         out["meta_status"] = status
         out["missing"] = {
@@ -284,10 +667,26 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
         if served == "file_fallback":
             out["freshness"] = "stale"
             out["fetch_status"] = "failed"
+        if trace.get("fetch_failed") and served_data is not None:
+            out["fetch_status"] = "failed"
+        elif trace.get("fetch_empty") and served_data is not None:
+            out["fetch_status"] = "empty"
+        elif trace.get("fetch_not_attempted") and served_data is not None:
+            out["fetch_status"] = "not_attempted"
+        if trace.get("stale") and served_data is not None:
+            out["freshness"] = "stale"
         return out
 
     record = record if isinstance(record, dict) else {}
-    rows = len(served_data)
+    # rows：优先用元数据里**捕获时**记录的行数。市场资金是 dict（不是 list），
+    # `len(served_data)` 会变成字段个数，永远对不上 total=2。
+    rec_rows = record.get("rows")
+    if isinstance(rec_rows, int) and not isinstance(rec_rows, bool) and rec_rows >= 0:
+        rows = rec_rows
+    elif isinstance(served_data, (list, dict)):
+        rows = len(served_data)
+    else:
+        rows = 1
     completeness = str(record.get("completeness") or "unknown")
     total = record.get("total")
     if completeness == "complete" and (total is None or rows != total):
@@ -312,6 +711,24 @@ def data_meta(cache_key, served_from=None, trace=None, data=None):
     out["freshness"] = _freshness_of(out["fetched_at"], served)
     if served == "file_fallback":
         out["fetch_status"] = "failed"      # 本次抓取失败后才退回的旧数据
+    elif served == "network":
+        # 持久化镜像里的 fetch_status 固定 not_attempted（历史版本状态不能冒充
+        # 本次请求）；本次确实打了上游并成功，请求状态在这里补。
+        out["fetch_status"] = "success"
+    if trace.get("fetch_failed") and served_data is not None:
+        out["fetch_status"] = "failed"
+    elif trace.get("fetch_empty") and served_data is not None:
+        out["fetch_status"] = "empty"
+    elif trace.get("fetch_not_attempted") and served_data is not None:
+        # 等待 leader 恢复/读已验证内存：数据本身可能来自成功抓取，
+        # 但“本次请求是否调用 Provider”必须按请求维度如实记为 not_attempted。
+        out["fetch_status"] = "not_attempted"
+    if trace.get("stale") and served_data is not None:
+        out["freshness"] = "stale"
+    # r2 P1-B：r1 写下的 v2 条目把腾讯报价日期标成 asof_source=derived。
+    # 资金数据没有这个业务日期，读到旧条目时也必须报 unknown，不能继续借用。
+    if cache_key == "market_flow" and record.get("asof_source") == "derived":
+        out["asof"] = "unknown"
     return out
 
 
@@ -416,6 +833,24 @@ def _get_from_cache(key):
     return None
 
 
+def _memory_entry(value, ts, params=None):
+    """构造可验证的内存条目：只有成功 Provider 写入才带 verified 标记。
+
+    verified 只代表“这份内存值由一次已通过校验的抓取产生”，不是全局抓取状态；
+    hash 用来防止测试/其他代码随后原地篡改同一条目仍被当成真实数据。
+    S3-7A：同时记录 params，内存层也要能拒绝“同键不同参数”的串味条目。
+    """
+    entry = {
+        "data": value,
+        "time": ts,
+        "verified": True,
+        "verified_hash": _fingerprint(value),
+    }
+    if params is not None:
+        entry["params"] = dict(params)
+    return entry
+
+
 def _set_in_cache(key, data):
     _IN_MEMORY_CACHE[key] = {'data': data, 'time': time.time()}
 
@@ -471,6 +906,51 @@ def _refresh_is_valid(fresh, validate_fn, existing):
     return True
 
 
+def _spawn_background(target, name="bg"):
+    """登记式的后台线程：便于测试/停机等待，避免“孤儿 SWR 线程”跨用例写缓存。
+
+    S3-7A 实测背景：SWR 线程若在测试的 mock 撤销后才完成，会真的打上游并把
+    数据写进*下一个*用例的临时缓存文件。生产上无害（本来就是后台刷新），
+    但测试必须能 join 到它，否则隔离性无法证明。
+    """
+    def _run():
+        try:
+            target()
+        finally:
+            with _BG_LOCK:
+                _BG_THREADS.discard(threading.current_thread())
+
+    t = threading.Thread(target=_run, name=name, daemon=True)
+    if not isinstance(t, threading.Thread):
+        # 测试可能把 threading.Thread 换成“内联执行”的假线程：不登记，直接跑
+        return t.start()
+    with _BG_LOCK:
+        _BG_THREADS.add(t)
+    t.start()
+    return t
+
+
+def background_threads():
+    """仍在运行的后台刷新线程（只读观测）。"""
+    with _BG_LOCK:
+        return [t for t in _BG_THREADS
+                if getattr(t, "is_alive", lambda: False)()]
+
+
+def wait_background(timeout=2.0):
+    """等待后台刷新线程结束；返回仍未结束的线程名列表（供测试/停机）。"""
+    deadline = time.time() + max(0.0, timeout)
+    while True:
+        alive = background_threads()
+        if not alive or time.time() >= deadline:
+            return [t.name for t in alive]
+        for t in alive:
+            join = getattr(t, "join", None)
+            if join is None:
+                continue
+            join(min(0.05, max(0.0, deadline - time.time())))
+
+
 def _spawn_refresh(cache_key, fetcher, validate_fn, meta_fn=None):
     """SWR 后台刷新：不阻塞当前请求，重建成功后更新内存 + 文件缓存。
 
@@ -512,14 +992,15 @@ def _spawn_refresh(cache_key, fetcher, validate_fn, meta_fn=None):
                 else:
                     _cache_update(cache_key, fresh, ts)
                 with _CACHE_LOCK:
-                    _IN_MEMORY_CACHE[cache_key] = {"data": fresh, "time": ts}
+                    _IN_MEMORY_CACHE[cache_key] = _memory_entry(
+                        fresh, ts, _cache_keys.params_for_key(cache_key))
                     _LAST_SUCCESS[cache_key] = ts
         except Exception:
             pass          # 后台刷新失败不影响前台：旧内存/文件缓存原样保留
         finally:
             _inflight_release(cache_key, evt)
 
-    threading.Thread(target=_refresh, daemon=True).start()
+    _spawn_background(_refresh, "swr:%s" % cache_key)
 
 
 def _get(url, params=None, timeout=8):
@@ -537,41 +1018,40 @@ def _get(url, params=None, timeout=8):
 
 def _market_status():
     """判断当前 A 股交易状态
-    返回: ('交易中'|'午间休盘'|'已收盘'|'周末休市'|'节假日休市', is_trading)
+    返回: ('交易中'|'开盘集合竞价'|'待连续竞价'|'收盘集合竞价'|'午间休盘'|'未开盘'|'已收盘'
+           |'周末休市'|'节假日休市'|'交易所特别休市'|'交易状态未知', refreshable)
 
-    2026-11：接入 market_calendar（法定节假日/调休补班）。
-    以前只判周末，国庆/春节期间会把上一交易日的快照当"交易中"返回。
-    没有日历文件时退回只判周末，但 calendar_info() 会明确标记未配置。
+    S5-A 起：
+      - 时间一律按 Asia/Shanghai 计算（`market_calendar.now_shanghai`），
+        不再读服务器本地时区；`TZ=UTC` 的部署不会再把 10:00 判成"已收盘"；
+      - 交易日走三态日历（`trading_day_status`）：日历缺失/损坏/来源未验证/
+        年份未覆盖时返回"交易状态未知"，**不冒充"交易中"或"确认休市"**；
+      - 时段按 2026-07-06 起上交所规则：09:15–09:25 开盘集合竞价、
+        09:25–09:30 待连续竞价、14:57–15:00 收盘集合竞价；
+      - 第二个返回值语义是 **refreshable**（此刻是否允许按 TTL 正常刷新），
+        不是"已确认在交易"，也不等于 in_session（09:25–09:30 的 in_session 为
+        False 但 refreshable 仍为 True）。未知时取 True：无法确认休市就按可能开市
+        处理，刷新仍受 TTL / single-flight 约束，既不会每请求打上游，
+        也不会像"确认休市"那样无限期直出旧缓存。
     """
-    now = datetime.now()
-    cal = load_calendar()
-    trading_day, day_reason = is_trading_day(now.date(), cal)
-    if not trading_day:
-        return (day_reason, False)
-    h, m = now.hour, now.minute
-    minutes = h * 60 + m
-    if 9*60+15 <= minutes < 9*60+30:
-        return ("集合竞价", True)
-    if 9*60+30 <= minutes < 11*60+30:
-        return ("交易中", True)
-    if 11*60+30 <= minutes < 13*60:
-        return ("午间休盘", False)
-    if 13*60 <= minutes < 15*60:
-        return ("交易中", True)
-    return ("已收盘", False)
+    state = market_state()
+    return state["status"], state["refreshable"]
 
 
 def calendar_info():
-    """给 /api/health 和测试用：日历配置状态（configured=False 说明节假日判断不完整）。"""
+    """给 /api/health 和测试用：日历配置状态（configured=False 说明不能驱动交易判断）。"""
     cal = load_calendar()
-    return {
+    info = calendar_state(cal=cal)
+    # 旧字段保持原样，新字段只增不改
+    info.update({
         "configured": cal["configured"],
         "source": cal["source"],
         "holidays": len(cal["holidays"]),
         "extra_trading_days": len(cal["extra"]),
         "error": cal["error"],
         "path": os.path.basename(cal["path"]),
-    }
+    })
+    return info
 
 
 def yuan_to_yi(value):
@@ -587,27 +1067,85 @@ def yuan_to_yi(value):
     return round(float(value) / 100_000_000, 2)
 
 
+def _finite_number(value):
+    """有限实数（bool 不算数值）。None 由调用方按字段规则单独处理。"""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(float(value)))
+
+
+def _flow_payload_numbers_valid(data):
+    """market_flow 实际输出到业务/图表的数值必须全部有限。
+
+    P1-r3：旧 v1 缓存的顶层金额合法、但 `indices[*]` 或 `index_price/
+    index_change` 里含 NaN/Infinity 时，`_has_valid_data()` 以前会放行。
+    这里覆盖：
+      - 顶层主力/超大/大单（必须有）；
+      - 顶层中单/小单（允许 None，不允许非有限）；
+      - index_price / index_change（允许 None，不允许非有限）；
+      - indices[*] 的上述金额字段（中/小单允许 None）。
+    """
+    for field in ("main_force", "super_large", "large_order"):
+        if not _finite_number(data.get(field)):
+            return False
+    for field in ("middle_order", "small_order"):
+        value = data.get(field)
+        if value is not None and not _finite_number(value):
+            return False
+    for field in ("index_price", "index_change"):
+        value = data.get(field)
+        if value is not None and not _finite_number(value):
+            return False
+    rows = data.get("indices")
+    if rows is not None:
+        if not isinstance(rows, list):
+            return False
+        for row in rows:
+            if not isinstance(row, dict):
+                return False
+            for field in ("main_force", "super_large", "large_order"):
+                if not _finite_number(row.get(field)):
+                    return False
+            for field in ("middle_order", "small_order"):
+                value = row.get(field)
+                if value is not None and not _finite_number(value):
+                    return False
+    return True
+
+
 def _has_valid_data(data):
-    """检查 dict 数据是否有真实值（非全零/全空）"""
+    """检查市场资金 dict 是否包含**真实的资金记录**（不是全零/全空）。
+
+    S2-C 修正：这里不再要求 `index_price > 0`。
+    指数报价（腾讯）与资金流（东财）是两个独立来源：报价失败不能让已经
+    成功拿到的资金数据变成"没有数据"；反过来，资金源失败时上游返回 None，
+    也不会因为报价存在就凭空组装出 0 亿资金合计。
+
+    S2-r3 P1：所有实际输出到业务/图表的数值（含嵌套 indices、index_price、
+    index_change）都必须有限；非有限旧缓存一律拒绝，允许受控刷新。
+
+    判据：
+      - 源明确返回过资金记录（`_flow_available is True`）→ 全 0 也是真实数据；
+      - 旧缓存没有该标记 → 退回"至少一项非零"的保守判断，避免把空结果当行情。
+    """
     if not data:
         return False
-    # 对于市场资金流：必须有真实的 fund flow 数据（主力资金非零或拆分项非零）
     if "main_force" in data:
-        flow_fields = ["main_force", "super_large", "large_order", "middle_order", "small_order"]
-        has_index = abs(data.get("index_price", 0)) > 0.01
-        if not has_index:
+        if not _flow_payload_numbers_valid(data):
             return False
-        # 源明确返回过资金记录（diff 非空）→ 即使每一项都恰好是 0.00 亿，也是真实数据。
-        # 只有"根本没拿到资金记录"时，才退回按数值非零判断（避免把空结果当行情）。
         if data.get("_flow_available") is True:
             return True
-        vals = [data.get(f) for f in flow_fields if isinstance(data.get(f), (int, float))]
+        flow_fields = ["main_force", "super_large", "large_order",
+                       "middle_order", "small_order"]
+        vals = [data.get(f) for f in flow_fields
+                if isinstance(data.get(f), (int, float))
+                and not isinstance(data.get(f), bool)
+                and math.isfinite(float(data.get(f)))]
         return any(abs(v) > 0.01 for v in vals)
     return True
 
 
 def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force=False,
-                trace=None, meta_fn=None):
+                trace=None, meta_fn=None, allow_file_fallback=True):
     """统一的缓存读写（SWR + single-flight + 数据标注注入）
 
     cache_key:    字符串标识
@@ -621,6 +1159,10 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
                   调用方据此判断"这次是从哪拿到的"，不用靠调用前的缓存状态去猜。
     meta_fn:      可选 `fn(value, ts) -> dict`；写缓存时生成旁路元数据（S3-3B）。
                   只对需要三维度可验证的 key（板块）传，其它 key 不传即老行为。
+    allow_file_fallback:
+                  False 时任何路径都不得退回磁盘旧值（S3-7A r2 / P1-B）。
+                  仅用于"可信元数据已声明 Mock"的恢复：旧 v1 行没有 is_mock，
+                  file_fallback 会把 Mock 文件当真实数据返回。
 
     行为：
     - 交易时段：TTL 内命中内存直接返回；过期先返回旧数据并后台重建（SWR）；
@@ -632,6 +1174,9 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
     status, is_trading = _market_status()
     ttl = ttl or _IN_MEMORY_TTL
     now = time.time()
+    # S3-7A：参数是缓存身份的一部分。所有层（内存/SWR/single-flight/文件/休市/force）
+    # 都用同一个 scoped key，并从键解析出同一份 params 做校验。
+    params = _cache_keys.params_for_key(cache_key)
 
     def _mark(where, version=None):
         """记录本次实际返回来源 + **该返回值所属的缓存版本**（r2）。
@@ -671,7 +1216,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
 
     def _store(value, ts=None):
         ts = ts if ts is not None else now
-        _IN_MEMORY_CACHE[cache_key] = {"data": value, "time": ts}
+        _IN_MEMORY_CACHE[cache_key] = _memory_entry(value, ts, params)
         _LAST_SUCCESS[cache_key] = ts
         # 旁路元数据与业务数据同一次落盘（S3-3B）；生成失败也不能影响主流程，
         # 但必须**同一次**把旧元数据删掉 —— 否则"新数据 + 旧元数据"可能因内容
@@ -691,29 +1236,79 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
             trace["persisted"] = bool(persisted)
         return value
 
-    def _file_cache():
-        """返回 (注入标注后的值, 该缓存条目的 fetched_at)；无缓存返回 (None, None)。
+    def _memory_usable(mem):
+        """内存条目也要过一遍“参数 + Mock + hash”三道闸（S3-7A P0-A/P0-B）。
 
-        r2：把 fetched_at 一并交出去 —— 调用方要把它当作"这份数据的版本"记进 trace，
-        供 data_meta() 校验元数据属于同一轮抓取。旧格式（裸 list）没有时间戳，版本为 None。
+        测试/旧代码手工塞进来的条目没有 verified_hash，保持兼容（不因缺字段否定）；
+        但一旦带了 hash 或 params，就必须对得上。
+        """
+        if not mem:
+            return False
+        stored_params = mem.get("params")
+        if stored_params is not None and params is not None \
+                and not _cache_keys.params_equal(stored_params, params):
+            if trace is not None:
+                trace["cache_rejected"] = "params_mismatch"
+            return False
+        value = mem.get("data")
+        if _envelope.value_declares_mock(value):
+            if trace is not None:
+                trace["mock_rejected"] = True
+            return False
+        verified_hash = mem.get("verified_hash")
+        if verified_hash is not None:
+            try:
+                if verified_hash != _envelope.data_hash(value):
+                    if trace is not None:
+                        trace["cache_rejected"] = "memory_hash_mismatch"
+                    return False
+            except _envelope.EnvelopeError:
+                if trace is not None:
+                    trace["cache_rejected"] = "memory_hash_error"
+                return False
+        return True
+
+    def _file_cache():
+        """返回 (注入标注后的值, 该缓存条目的 fetched_at)；无可用缓存返回 (None, None)。
+
+        S3-7A：文件层统一经过 `cache_envelope.read_entry()`。hash/bind 不匹配、
+        Mock、未知版本、params 不符都**不返回业务值**（P1-B/P1-C）；
+        只有纯时间/来源元数据不一致时，才允许降级返回并标记 untrusted。
         """
         with _CACHE_LOCK:
             raw = _load_cache().get(cache_key)
         if raw is None:
             return None, None
-        if isinstance(raw, dict) and "__data" in raw:
-            val, fetched_at = raw["__data"], raw.get("fetched_at")
-        else:
-            # 旧格式（有数据、无时间戳）：不猜时间，asof=None 表示"抓取时间未知"
-            val, fetched_at = raw, None
+        result = _envelope.read_entry(raw, cache_key, params)
+        if not result.usable:
+            if trace is not None:
+                trace["cache_rejected"] = result.status
+                trace["cache_reason"] = result.reason
+            return None, None
+        if trace is not None and result.status == _envelope.READ_META_MISMATCH:
+            trace["meta_untrusted"] = result.reason
+        val, fetched_at = result.data, result.fetched_at
+        if trace is not None:
+            # S3-7A r2：记录**持久化的原始值**的内容指纹，供删除事务比对。
+            # 不能用注入 `_asof/_stale` 之后的副本 —— 那已经不是文件里的那一份。
+            trace["served_hash"] = _fingerprint(val)
+            trace["served_fetched_at"] = fetched_at
         if fetched_at:
             # 重启后把落盘的抓取时间补回内存，/api/ready 与前端时间戳才有依据
             _LAST_SUCCESS.setdefault(cache_key, fetched_at)
         return _inject(val, fetched_at), fetched_at
 
     def _ok(v):
-        """None 永远不算有效数据：宁可显示"暂无数据"，也不能把 null 存进缓存。"""
+        """None 永远不算有效数据：宁可显示"暂无数据"，也不能把 null 存进缓存。
+
+        S3-7A：行级 Mock 也不算有效数据 —— 不管 Provider 怎么说，Mock 不能
+        进入生产响应（`meta.is_mock=false` 也不能覆盖）。
+        """
         if v is None:
+            return False
+        if _envelope.value_declares_mock(v):
+            if trace is not None:
+                trace["mock_rejected"] = True
             return False
         return validate_fn is None or validate_fn(v)
 
@@ -731,6 +1326,12 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
                       "" if good else "返回空数据或未通过校验")
         return v
 
+    def _fallback_file():
+        """文件缓存兜底；`allow_file_fallback=False` 时一律视为没有旧值。"""
+        if not allow_file_fallback:
+            return None, None
+        return _file_cache()
+
     # 强制刷新：跳过所有缓存层，同步拉取并写回
     if force:
         _bump("miss")
@@ -738,7 +1339,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
         if _ok(fresh):
             _mark("network", now)
             return _inject(_store(fresh), now)
-        cached, cver = _file_cache()
+        cached, cver = _fallback_file()
         if cached is not None:
             _mark("file_fallback", cver)   # 强制刷新失败 → 返回旧缓存，同样是降级
             return cached
@@ -747,6 +1348,11 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
 
     if is_trading:
         mem = _IN_MEMORY_CACHE.get(cache_key)
+        if not _memory_usable(mem):
+            if mem is not None:
+                # 参数不符/行内 Mock/内容被篡改：摘掉，不能让它参与 SWR 或命中。
+                _IN_MEMORY_CACHE.pop(cache_key, None)
+            mem = None
         # 1) 新鲜内存 → 直接返回
         if mem and (now - mem["time"]) < ttl:
             _bump("hit")
@@ -769,11 +1375,11 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
             evt = other
             evt.wait(5)  # 别人正在构建：最多等 5 秒
             mem = _IN_MEMORY_CACHE.get(cache_key)
-            if mem:
+            if mem and _memory_usable(mem):
                 _bump("hit")
                 _mark("memory", mem["time"])   # 等别人构建完再读内存 = 内存命中，不是读文件
                 return _inject(mem["data"], mem["time"])
-            cached, cver = _file_cache()
+            cached, cver = _fallback_file()
             if cached is not None:
                 # 等到的是"别人没建成、只剩旧文件缓存"→ 这是降级，不是休市读盘
                 _mark("file_fallback", cver)
@@ -787,7 +1393,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
                 _mark("network", now)
                 return _inject(_store(fresh), now)
             # 构建失败（含网络异常）→ 文件缓存兜底
-            cached, cver = _file_cache()
+            cached, cver = _fallback_file()
             if cached is not None:
                 _mark("file_fallback", cver)
                 return cached
@@ -796,7 +1402,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
         except Exception:
             # 抓取抛异常（超时/连接失败）不能把整个请求打成 500：
             # 有旧缓存就返回旧缓存（带 _stale），没有就返回 None 让路由给"暂无数据"
-            cached, cver = _file_cache()
+            cached, cver = _fallback_file()
             if cached is not None:
                 _mark("file_fallback", cver)
             else:
@@ -808,7 +1414,7 @@ def _cached_get(cache_key, fetcher, validate_fn=None, source="", ttl=None, force
             _inflight_release(cache_key, evt)
 
     # 非交易时段：优先文件缓存（定格快照）
-    cached, cver = _file_cache()
+    cached, cver = _fallback_file()
     # 注意：缓存值可能是 list（板块资金流），list 没有 _stale 字段，不能直接 .get()
     if cached is not None and not (isinstance(cached, dict) and cached.get("_stale")):
         _bump("closed_served")
@@ -857,92 +1463,231 @@ MARKET_FLOW_INDICES = (
 )
 
 
-def get_market_flow():
-    """全市资金流向（基于东方财富真实数据 + 文件缓存）"""
-    def _fetch():
-        # 只有真正从行情源拿到时间才填：以前默认 datetime.now()，
-        # 源不给时间（或干脆没数据）时会把"今天"当成交易日写进页面，属于凭空生成日期。
-        date = ""
-        index_name = "上证指数"
-        index_price = 0
-        index_change = 0
+def _provider_status(result):
+    """ProviderResult → 请求级四态（success/partial/empty/failed/not_attempted）。
 
-        # 并行调用腾讯（大盘行情） + 东方财富（资金流向）
-        # 东财这一段整体交给 Provider：ulist.np 的 diff 是"每指数一条快照"，不是 klines，
-        # 解析、元→亿、缺字段语义都在 Provider 里（见 §4.6 设计）。
-        parts = None
-        flow_res = None
+    `unavailable` 表示根本没调用（未注册/主动关闭），归入 not_attempted；
+    `stale` 只应由缓存层产生，Provider 返回时按 success 处理。
+    """
+    if result is None:
+        return "failed"
+    status = getattr(result, "status", "") or "failed"
+    if status == "unavailable":
+        return "not_attempted"
+    return status if status in ("success", "partial", "empty", "failed", "stale") else "failed"
+
+
+def _asof_or_unknown(value):
+    """业务日期只接受源明确给出的 8 位日期；否则 unknown，绝不拿 now() 顶替。"""
+    raw = str(value or "").strip()
+    if len(raw) == 8 and raw.isascii() and raw.isdigit():
+        return raw
+    if (len(raw) == 10 and raw[4] == "-" and raw[7] == "-"
+            and raw.replace("-", "").isascii() and raw.replace("-", "").isdigit()):
+        return raw.replace("-", "")
+    return "unknown"
+
+
+def _market_flow_meta(value, fetched_at):
+    """market_flow 的 v2 元数据：只描述**这份数据本身**，不写请求状态。
+
+    * rows = 实际可用的指数条数；total = 配置的指数个数；
+    * completeness：两个指定指数都可用且中/小单齐全才是 complete；
+    * missing：缺失指数以 `index:<code>` 记；
+    * asof 只来自 `flow_asof`（东方财富资金数据自己的业务日期）；
+      东财 ulist 没有时间戳 → unknown。**绝不**借用腾讯报价日期；
+    * asof_source：provider / unknown，如实反映上面的来源；
+    * fetch_status 固定 not_attempted —— 持久化条目不代表任何一次请求。
+    """
+    indices = value.get("indices") or []
+    configured = value.get("configured_indices") or []
+    coverage = value.get("configured_index_coverage") or "unknown"
+    complete = (coverage == "complete" and not value.get("_flow_partial")
+                and len(indices) == len(configured))
+    missing = ["index:%s" % code for code in (value.get("missing_indices") or [])]
+    for code in (value.get("missing_amount_indices") or []):
+        item = "index:%s:amount" % code
+        if item not in missing:
+            missing.append(item)
+    asof = _asof_or_unknown(value.get("flow_asof"))
+    meta = {
+        "schema": _META_SCHEMA,
+        "cache_key": "market_flow",
+        "source": "eastmoney_flow",
+        "fetch_status": "not_attempted",
+        "completeness": "complete" if complete else "partial",
+        "rows": len(indices),
+        "total": len(configured) or None,
+        "missing": missing,
+        "notes": [],
+        "duplicates": int(value.get("duplicates") or 0),
+        "asof": asof,
+        "asof_source": "provider" if asof != "unknown" else "unknown",
+        "is_mock": False,
+    }
+    return meta
+
+
+def get_market_flow(trace=None):
+    """指定指数（上证 / 深证成指）资金合计。
+
+    口径（S2-B）：两个指数齐全只证明 `configured_index_coverage=complete`，
+    不推断全市场；`full_market_coverage` 恒为 unknown。缺失指数时 total 是
+    部分合计，标签由上层按 coverage 生成。
+    """
+    attempt = {}
+
+    def _fetch():
+        # 记录是谁执行的：只有本请求线程同步抓到的结果才能当作"本次请求状态"。
+        # SWR 后台线程同样会调用 _fetch，但那是另一次请求，不能写进本次 trace。
+        attempt["thread"] = threading.get_ident()
+
+        date = ""
+        index_name = MARKET_FLOW_INDICES[0]["name"]
+        index_price = None
+        index_change = None
+
+        # 并行调用腾讯（大盘行情） + 东方财富（资金流向），互不阻塞。
         with ThreadPoolExecutor(max_workers=2) as pool:
-            tencent_fut = pool.submit(_tencent_quote, "000001")
+            tencent_fut = pool.submit(_providers.call, "tencent_quote", "000001")
             em_fut = pool.submit(_providers.call, "eastmoney_flow",
                                  mode="market_snapshot", indices=MARKET_FLOW_INDICES)
-            parts = tencent_fut.result()
+            quote_res = tencent_fut.result()
             flow_res = em_fut.result()
 
+        quote_status = _provider_status(quote_res)
+        parts = quote_res.data if (quote_res is not None and quote_res.ok()) else None
         if parts:
-            index_name = parts[1] if parts[1] else "上证指数"
-            index_price = float(parts[3]) if parts[3] else 0
-            index_change = float(parts[32]) if len(parts) > 32 and parts[32] else 0
-            date = parts[30][:8] if len(parts) > 30 and parts[30] else date
+            try:
+                name = parts[1] if len(parts) > 1 and parts[1] else index_name
+                price = float(parts[3]) if len(parts) > 3 and parts[3] else None
+                change = float(parts[32]) if len(parts) > 32 and parts[32] else None
+            except (TypeError, ValueError):
+                name, price, change = index_name, None, None
+                quote_status = "empty"
+            # P1-A 防御：报价也必须是有限数，NaN/Infinity 不能进 JSON。
+            if price is not None and not math.isfinite(price):
+                price = None
+            if change is not None and not math.isfinite(change):
+                change = None
+            # 价格 <= 0（停牌/空字段）不是可用报价：保留 None，绝不写 0。
+            if price is None or price <= 0:
+                index_price = None
+                index_change = None
+                quote_status = "empty"
+            else:
+                index_name, index_price, index_change = name, price, change
+                if len(parts) > 30 and parts[30]:
+                    raw_date = _asof_or_unknown(str(parts[30])[:8])
+                    date = "" if raw_date == "unknown" else raw_date
+        elif quote_status == "success":
+            quote_status = "empty"
 
-        main_force = 0
-        super_large = 0
-        large_order = 0
-        middle_order = 0
-        small_order = 0
-        flow_available = False      # 东财是否真的给了资金记录（区分"零值"与"没数据"）
-        flow_partial = False        # 中单/小单金额缺失 → 未知而不是 0
-
-        if flow_res is not None and flow_res.ok():
-            flow_available = True
-            total = flow_res.data["total"]
-            main_force = total["main_force"]
-            super_large = total["super_large"]
-            large_order = total["large_order"]
-            middle_order = total["middle_order"]
-            small_order = total["small_order"]
-            flow_partial = bool(flow_res.data.get("partial"))
-
-        # 只要有一边没拿到，就不能组装成"行情"：
-        #   - 没有指数 → 价格是假的 0；
-        #   - 没有资金记录（flow_available=False）→ 0.00 亿是"没数据"造出来的，不是真实零值。
-        # 两种都返回 None，让页面显示"暂无数据"。真实零值（源确实给了全 0 记录）不受影响。
-        if not flow_available or index_price <= 0:
+        flow_status = _provider_status(flow_res)
+        flow_data = flow_res.data if (flow_res is not None and flow_res.ok()) else None
+        if not isinstance(flow_data, dict):
+            # 资金源失败/为空：不拿报价伪造 0 亿合计。
+            attempt.update(flow=flow_status, quote=quote_status,
+                           flow_usable=False, quote_usable=index_price is not None)
+            return None
+        total = flow_data.get("total")
+        if not isinstance(total, dict):
+            # 一个可用金额都没有（例如全部缺 f62/f66/f72）：同样不造 0。
+            attempt.update(flow=flow_status, quote=quote_status,
+                           flow_usable=False, quote_usable=index_price is not None)
             return None
 
-        # 多源累加后的浮点尾巴统一收口（单位已是亿元，两位小数是接口契约）
-        main_force = round(main_force, 2)
-        super_large = round(super_large, 2)
-        large_order = round(large_order, 2)
-        middle_order = round(middle_order, 2) if middle_order is not None else None
-        small_order = round(small_order, 2) if small_order is not None else None
+        attempt.update(flow=flow_status, quote=quote_status,
+                       flow_usable=True, quote_usable=index_price is not None)
 
-        if flow_partial:
-            # 未知 ≠ 0：前端 fmt.money(None) 会显示 "--"
-            middle_order = None
-            small_order = None
+        flow_asof = _asof_or_unknown(getattr(flow_res, "asof", ""))
+
+        def _num(v):
+            """金额必须是有限实数；NaN/Infinity/bool 一律 None，绝不进 JSON。"""
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return None
+            number = float(v)
+            if not math.isfinite(number):
+                return None
+            return round(number, 2)
+
+        main_force = _num(total.get("main_force"))
+        super_large = _num(total.get("super_large"))
+        large_order = _num(total.get("large_order"))
+        if main_force is None or super_large is None or large_order is None:
+            # 兜底：Provider 已拒绝非法金额；这里再确认一次，绝不返回 NaN/Infinity。
+            attempt.update(flow_usable=False)
+            return None
 
         return {
             # 字段口径版本：2 = 中单/小单取 f78/f84、金额一律 元→亿。
             # 旧缓存（v1）里的中单/小单是百分比被当成亿，读到就丢弃重取。
             "_flow_fields_v": 2,
-            "_flow_available": flow_available,
-            "_flow_partial": flow_partial,
+            "_flow_available": True,
+            "_flow_partial": bool(flow_data.get("partial")),
             "main_force": main_force,
             "super_large": super_large,
             "large_order": large_order,
-            "middle_order": middle_order,
-            "small_order": small_order,
+            "middle_order": _num(total.get("middle_order")),
+            "small_order": _num(total.get("small_order")),
+            # 旧字段：腾讯报价日期。保留兼容，但不能当作资金业务日期。
             "date": date,
+            "date_source": "tencent_quote" if date else "unknown",
+            # 资金数据自己的业务日期：东财没给就是 unknown（P1-B）。
+            "flow_asof": flow_asof,
             "index_name": index_name,
             "index_price": index_price,
-            "index_change": index_change
+            "index_change": index_change,
+            # S2-A/B：口径事实随数据一起返回（不是请求状态）
+            "configured_indices": list(flow_data.get("configured_indices") or []),
+            "configured_names": list(flow_data.get("configured_names") or []),
+            # 逐指数明细：元数据 rows 以它为准（dict 型数据不能再用 len()）
+            "indices": list(flow_data.get("indices") or []),
+            "configured_index_coverage": flow_data.get("configured_index_coverage") or "unknown",
+            "full_market_coverage": "unknown",
+            "missing_indices": list(flow_data.get("missing") or []),
+            "missing_amount_indices": list(flow_data.get("missing_amounts") or []),
+            "duplicates": int(flow_data.get("duplicates") or 0),
+            "unexpected_indices": list(flow_data.get("unexpected") or []),
         }
 
-    out = _cached_get("market_flow", _fetch, validate_fn=_has_valid_data)
-    # 旧口径缓存（v1）自愈：里面的中单/小单是错的，不能继续展示，重取一次覆盖
+    key = _cache_keys.build("market_flow")
+    out = _cached_get(key, _fetch, validate_fn=_has_valid_data,
+                      trace=trace, meta_fn=_market_flow_meta)
+    # 旧口径缓存（v1）自愈：里面的中单/小单是错的，不能继续展示，重取一次覆盖。
     if isinstance(out, dict) and out.get("_flow_fields_v") != 2:
-        out = _cached_get("market_flow", _fetch, validate_fn=_has_valid_data, force=True)
+        out = _cached_get(key, _fetch, validate_fn=_has_valid_data,
+                          trace=trace, meta_fn=_market_flow_meta, force=True)
+    # P1-A：文件回退路径不经过 validate_fn；旧缓存里的 NaN/Infinity 不能借此
+    # 绕过有限性校验。这里对最终结果再验一次，无效就当没有数据。
+    if isinstance(out, dict) and not _has_valid_data(out):
+        if trace is not None:
+            trace["cache_rejected"] = "invalid_fallback"
+        out = None
+
+    # ---- 请求级 Provider 状态（绝不落盘）----
+    served = (trace or {}).get("served") or "none"
+    ran_here = attempt.get("thread") == threading.get_ident()
+    if ran_here:
+        providers = {
+            "flow": {"name": "eastmoney_flow", "status": attempt.get("flow", "failed"),
+                     "usable": bool(attempt.get("flow_usable"))},
+            "quote": {"name": "tencent_quote", "status": attempt.get("quote", "failed"),
+                      "usable": bool(attempt.get("quote_usable"))},
+            "served_from": served,
+        }
+    else:
+        providers = {
+            "flow": {"name": "eastmoney_flow", "status": "not_attempted", "usable": None},
+            "quote": {"name": "tencent_quote", "status": "not_attempted", "usable": None},
+            "served_from": served,
+        }
+    if trace is not None:
+        trace["providers"] = providers
+
+    if isinstance(out, dict):
+        out = dict(out)                       # 注入只改本次返回值，不写回缓存
+        out["_providers"] = providers
     return out
 
 
@@ -966,21 +1711,8 @@ def _num(v, default=0.0):
         return default
 
 
-# 固定板块列表（A股行业板块）
-SECTOR_LIST = [
-    "银行", "保险", "证券", "房地产开发", "半导体",
-    "软件开发", "通信设备", "汽车整车", "汽车零部件", "锂电池",
-    "白酒", "食品饮料", "医药商业", "化学制药", "医疗器械",
-    "煤炭开采", "钢铁", "有色金属", "电力", "光伏设备",
-    "军工装备", "家电", "纺织服装", "商业百货", "文化传媒",
-    "游戏", "航空机场", "物流", "工程建设", "水泥建材"
-]
-
 SECTOR_FLOW_TTL = 60          # 板块资金流：分钟级变量，5 页抓取成本高，60s 足够
 SECTOR_VALUATION_TTL = 300    # 板块估值：PE/PB 是日频基本面，5 分钟粒度已过剩
-
-# 最近一次 Provider 结果（S3-3A：只记在内存供观察）
-_SECTOR_LAST_RESULT = {}
 
 # 旧缓存一次性安全刷新：key -> 上次尝试时刻（进程内；重启后再试一次是期望行为）
 _LEGACY_MIGRATION_AT = {}
@@ -1037,7 +1769,7 @@ def _sector_meta_from(res, value, ts, cache_key, mode):
         "notes": [str(n) for n in (extra.get("notes") or [])],
         "duplicates": int(extra.get("duplicates") or 0),
         "asof": res.asof or "",
-        "asof_source": "upstream" if res.asof else "unknown",
+        "asof_source": "provider" if res.asof else "unknown",
     })
     return meta
 
@@ -1062,42 +1794,9 @@ def _needs_legacy_migration(cache_key):
     return True
 
 
-def _mock_sector_flow():
-    """模拟板块资金流（默认关闭；仅 ALLOW_MOCK_FALLBACK=True 时用于界面演示）。
-
-    ⚠️ Q7=A：S3-6 连同 ALLOW_MOCK_FALLBACK 一起删除。保留期间必须打 is_mock=True，
-       不允许混进真实分析。
-    """
-    result = []
-    market_change = _get_market_change()
-    random.seed(datetime.now().strftime("%Y%m%d"))
-    growth = ["半导体", "软件开发", "通信设备", "光伏设备", "锂电池", "军工装备", "游戏"]
-    cyclical = ["证券", "有色金属", "煤炭开采", "钢铁", "水泥建材", "房地产开发", "汽车整车"]
-    defensive = ["银行", "电力", "食品饮料", "煤炭开采", "医药商业", "白酒", "保险"]
-    for name in SECTOR_LIST:
-        if name in growth:
-            offset = random.uniform(-2.0, 4.0)
-        elif name in cyclical:
-            offset = random.uniform(-3.0, 3.0)
-        else:
-            offset = random.uniform(-1.5, 2.0)
-        change = round(market_change + offset, 2)
-        if name in defensive and market_change < -1:
-            change = round(change + random.uniform(1.0, 3.0), 2)
-            change = min(change, 2.0)
-        flow = round(change * random.uniform(2, 6), 2)
-        result.append({"name": name, "change": change, "flow": flow})
-    result.sort(key=lambda x: x["change"], reverse=True)
-    for row in result:
-        row["is_mock"] = True
-    return result
-
-
 def _sector_provider_result(mode):
-    """调用板块 Provider（registry 里已注册）并留一份结果供观察/后续元数据使用。"""
-    res = _providers.call("eastmoney_sector", mode=mode)
-    _SECTOR_LAST_RESULT[mode] = res
-    return res
+    """调用板块 Provider（registry 里已注册）；结果只作为本次请求的局部返回值。"""
+    return _providers.call("eastmoney_sector", mode=mode)
 
 
 def _validate_sectors(data):
@@ -1112,12 +1811,142 @@ def _validate_sectors(data):
     return False
 
 
+def _has_mock_rows(value):
+    """递归识别旧 mock 标记；只用于拒绝旧缓存/旧元数据，不生成任何数据。"""
+    if isinstance(value, list):
+        return any(isinstance(row, dict) and row.get("is_mock") for row in value)
+    if isinstance(value, dict):
+        if value.get("is_mock"):
+            return True
+        return any(_has_mock_rows(v) for v in value.values() if isinstance(v, (list, dict)))
+    return False
+
+
+# 旧 mock 缓存恢复协调：只记录“谁在刷新/上次刷新何时/刷新出的数据”，
+# 不共享 ProviderResult，也不把一次请求的 fetch_status 冒充给另一请求。
+_MOCK_REPAIR_LOCK = threading.Lock()
+_MOCK_REPAIR_INFLIGHT = {}          # cache_key -> threading.Event
+_MOCK_REPAIR_LAST = {}              # cache_key -> 上次强制刷新完成时刻
+_MOCK_REPAIR_RESULT = {}            # cache_key -> 刷新出的真实数据（仅数据）
+_MOCK_REPAIR_COOLDOWN = 30.0        # 失败后 30s 内不重复打上游
+_MOCK_REPAIR_WAIT = 10.0
+
+
+def _memory_verified_real(cache_key):
+    """只有“成功抓取写入 + 内容未被替换 + 无 Mock 标记”的内存才可用于跳过文件 Mock。"""
+    mem = _IN_MEMORY_CACHE.get(cache_key)
+    if not isinstance(mem, dict) or mem.get("verified") is not True:
+        return False
+    value = mem.get("data")
+    if value is None or _has_mock_rows(value):
+        return False
+    return mem.get("verified_hash") == _fingerprint(value)
+
+
+def _sector_file_mock_reason(cache_key):
+    """文件层为什么被判为 Mock："" / "rows"（行内标记）/ "meta"（可信元数据）。
+
+    r2：调用方必须保留触发原因。元数据声明 Mock、而行数据没有 `is_mock` 的
+    旧 v1 缓存，恢复失败时**不能**让 `_cached_get` 的 file_fallback 把旧文件
+    当真实数据返回 —— 只检查行级标记会漏掉这种情况。
+    """
+    try:
+        value, fetched_at = _cache_payload(cache_key)
+    except Exception:
+        return ""
+    if _has_mock_rows(value):
+        return "rows"
+    record = _meta_record(cache_key)
+    if isinstance(record, dict) and record.get("is_mock"):
+        if _meta_trust(record, value, fetched_at) == "ok":
+            return "meta"
+    return ""
+
+
+def _sector_file_meta_mock(cache_key):
+    """只检查文件数据/可信元数据，供内存已验证真实时做局部判断。"""
+    return bool(_sector_file_mock_reason(cache_key))
+
+
+def _serve_verified_memory(cache_key, trace=None, stale=False, attempted_failed=False,
+                           attempted_empty=False):
+    """文件仍旧 Mock、但内存已有可验证真实数据时，按内存返回，不再打上游。"""
+    mem = _IN_MEMORY_CACHE[cache_key]
+    value = mem["data"]
+    if isinstance(value, dict):
+        value = dict(value)
+        ts = mem.get("time")
+        value["_asof"] = ts
+        value["_asof_known"] = ts is not None
+        value["_age_sec"] = round(time.time() - ts, 1) if ts else None
+        value["_stale"] = bool(stale)
+        value["_stale_reason"] = "内存真实数据已超过 TTL" if stale else ""
+        value["_market_status"] = _market_status()[0]
+        value["_source"] = "eastmoney_sector"
+    if trace is not None:
+        trace["served"] = "memory"
+        trace["version"] = mem.get("time")
+        trace["verified_memory"] = True
+        if attempted_failed:
+            trace["fetch_failed"] = True       # 本请求确实尝试过上游且失败
+        elif attempted_empty:
+            trace["fetch_empty"] = True        # 上游正常返回空，不是网络失败
+        else:
+            trace["fetch_not_attempted"] = True  # 本次请求没有调用 Provider
+        if stale:
+            trace["stale"] = True
+    return value
+
+
+def _sector_memory_mock_reason(cache_key):
+    """内存层 Mock 判定（只看内存，不替文件层做决定）。
+
+    r3：memory 与 file 必须分开判定。内存有行级 Mock 不等于文件层也是 Mock；
+    文件回退必须服从文件层自己的检查结果。
+    """
+    mem = _IN_MEMORY_CACHE.get(cache_key)
+    if isinstance(mem, dict) and _has_mock_rows(mem.get("data")):
+        return "memory_rows"
+    return ""
+
+
+def _sector_cache_mock_reason(cache_key):
+    """读时守卫：内存、文件数据、可信旁路元数据任一声明 Mock 即视为污染。
+
+    返回触发原因（"" = 未污染）：
+      memory_rows  内存条目自带行级 Mock
+      rows         文件行数据带 Mock 标记
+      meta         文件旁路元数据可信地声明 is_mock=True（行数据可能没有标记）
+
+    例外：内存已持有“成功 Provider 写入且 hash 未被替换”的真实数据时，
+    文件里的旧 Mock 不能反过来屏蔽这份真实数据；此时返回 ""，
+    由 _sector_cached_get 走 _serve_verified_memory，绝不再读文件 Mock。
+
+    注意（r3）：本函数只用于“是否需要进入恢复”。**文件是否允许回退**必须
+    另读 `_sector_file_mock_reason()`，不能拿这里的返回值当文件层状态。
+    """
+    memory_reason = _sector_memory_mock_reason(cache_key)
+    if memory_reason:
+        return memory_reason
+    if _memory_verified_real(cache_key):
+        return ""
+    return _sector_file_mock_reason(cache_key)
+
+
+def _sector_cache_looks_mock(cache_key):
+    """兼容旧调用：只要任一层声明 Mock 就返回 True。"""
+    return bool(_sector_cache_mock_reason(cache_key))
+
+
+
 def _sector_cached_get(cache_key, mode, ttl, trace=None):
     """板块两个接口共用的取数路径：Provider → 缓存 → 旁路元数据 → 旧缓存迁移。
 
     - `meta_fn` 让 metadata 与数据同一次落盘（partial 不会在缓存里变成 complete）
     - 旧缓存（无可信元数据）先做**一次**安全刷新；刷新失败仍返回旧数据，
       由 data_meta() 如实标 unknown/stale（绝不冒充完整）
+    - S3-6：旧版 Mock 缓存读时拒绝；同一 key 的并发恢复只允许一个请求真正打上游，
+      其余请求等待协调结果，失败则直接返回 None（不重复刷、不把旧 Mock 当数据）。
     """
     captured = {}
 
@@ -1125,8 +1954,6 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
         res = _sector_provider_result(mode)
         captured["res"] = res
         if res.status in ("failed", "empty") or not res.data:
-            if ALLOW_MOCK_FALLBACK:
-                return _mock_sector_flow() if mode == "flow" else _mock_sector_valuation()
             return None
         return res.data
 
@@ -1135,31 +1962,147 @@ def _sector_cached_get(cache_key, mode, ttl, trace=None):
 
     def _finish(out):
         """Provider 内部把异常转成 failed 状态，不会往上抛 ——
-        所以"这次到底成没成"要从 ProviderResult 回填到 trace，供 Headers 使用。"""
-        if out is None and trace is not None:
+        所以"这次到底成没成"要从 ProviderResult 回填到 trace，供 Headers 使用。
+
+        r4：即使 out 是旧文件 Mock（非 None），也必须记录本次真实的 failed/empty；
+        否则 _reject_mock 会把 leader 误标成 not_attempted。
+        """
+        if trace is not None:
             res = captured.get("res")
             if res is not None:
                 if res.status == "failed":
                     trace["fetch_failed"] = True
                 elif res.status == "empty":
                     trace["fetch_empty"] = True
+            # 本请求只读内存/文件，没有独立调用 Provider。
+            if (out is not None and not trace.get("fetch_failed")
+                    and not trace.get("fetch_empty")
+                    and trace.get("served") in ("memory", "stale", "file")):
+                trace["fetch_not_attempted"] = True
         return out
+
+    def _force_refresh(allow_file_fallback=True):
+        return _finish(_cached_get(cache_key, _fetch, validate_fn=_validate_sectors,
+                                   source="eastmoney_sector", ttl=ttl, force=True,
+                                   trace=trace, meta_fn=_meta,
+                                   allow_file_fallback=allow_file_fallback))
+
+    def _reject_mock():
+        if trace is not None:
+            trace["mock_rejected"] = True
+            trace["served"] = "none"
+            # 只有确实没有调用上游时才记 not_attempted；leader 的 failed/empty 已由
+            # _finish 记录，不能被“拒绝 Mock”覆盖。
+            if not trace.get("fetch_failed") and not trace.get("fetch_empty"):
+                trace["fetch_not_attempted"] = True
+        return None
+
+    def _repair_mock(allow_stale_fallback=False, trigger="", file_mock_reason=""):
+        """返回真实数据或 None；同一 key 同时最多一个 leader 打上游。
+
+        allow_stale_fallback：过期已验证内存场景。失败/冷却时返回旧真实内存
+        （trace.stale=True），而不是返回 None，也绝不返回旧文件 Mock。
+
+        trigger：本次进入恢复的触发原因，仅用于诊断。
+
+        file_mock_reason（r3）：文件层**独立**判定结果（"" / "rows" / "meta"）。
+        文件回退只服从它：`meta`/`rows` 表示文件层本身是 Mock，本次恢复必须
+        `allow_file_fallback=False`；只有内存 Mock 时它仍为 ""，合法真实文件
+        可以按原有规则安全降级。不得再用 `trigger` 代替文件层状态。
+        """
+        reject_file = file_mock_reason in ("meta", "rows")
+        leader = False
+        evt = None
+        with _MOCK_REPAIR_LOCK:
+            last = _MOCK_REPAIR_LAST.get(cache_key, 0.0)
+            if time.time() - last < _MOCK_REPAIR_COOLDOWN:
+                if allow_stale_fallback and _memory_verified_real(cache_key):
+                    return _serve_verified_memory(cache_key, trace, stale=True)
+                return _reject_mock()
+            evt = _MOCK_REPAIR_INFLIGHT.get(cache_key)
+            if evt is None:
+                evt = threading.Event()
+                _MOCK_REPAIR_INFLIGHT[cache_key] = evt
+                _MOCK_REPAIR_RESULT.pop(cache_key, None)
+                leader = True
+        if not leader:
+            evt.wait(_MOCK_REPAIR_WAIT)
+            recovered = _MOCK_REPAIR_RESULT.get(cache_key)
+            if recovered is not None and not _has_mock_rows(recovered):
+                if trace is not None:
+                    trace["served"] = "memory"
+                    trace["fetch_not_attempted"] = True   # follower 本身没有调 Provider
+                return recovered
+            if allow_stale_fallback and _memory_verified_real(cache_key):
+                return _serve_verified_memory(cache_key, trace, stale=True)
+            return _reject_mock()
+        try:
+            try:
+                out = _force_refresh(allow_file_fallback=not reject_file)
+            except Exception:
+                out = None          # 恢复失败只拒绝本批，不让异常穿透成 500
+            if out is None or _has_mock_rows(out):
+                out = None
+            with _MOCK_REPAIR_LOCK:
+                _MOCK_REPAIR_LAST[cache_key] = time.time()
+                if out is not None:
+                    _MOCK_REPAIR_RESULT[cache_key] = out
+            if out is not None:
+                return out
+            if allow_stale_fallback and _memory_verified_real(cache_key):
+                if trace is not None and trace.get("fetch_empty"):
+                    return _serve_verified_memory(cache_key, trace, stale=True,
+                                                  attempted_empty=True)
+                return _serve_verified_memory(cache_key, trace, stale=True,
+                                               attempted_failed=True)
+            return _reject_mock()
+        finally:
+            with _MOCK_REPAIR_LOCK:
+                _MOCK_REPAIR_INFLIGHT.pop(cache_key, None)
+                evt.set()
+
+    file_mock_reason = _sector_file_mock_reason(cache_key)
+    if _memory_verified_real(cache_key) and file_mock_reason:
+        # 合法真实内存优先于旧文件 Mock；但仍必须遵守缓存 TTL。
+        mem = _IN_MEMORY_CACHE[cache_key]
+        ttl_eff = ttl or _IN_MEMORY_TTL
+        age = max(0.0, time.time() - (mem.get("time") or 0))
+        fresh = age < ttl_eff
+        trading = _market_status()[1]
+        if fresh or not trading:
+            # TTL 内/休市：直接返回已验证内存，不读文件 Mock、不打上游。
+            return _serve_verified_memory(cache_key, trace, stale=not fresh)
+        # 交易中且过期：进入受控刷新，单键只允许一个 leader 打上游；
+        # 失败/冷却时返回旧真实内存并标 stale，绝不返回旧 Mock。
+        return _repair_mock(allow_stale_fallback=True, trigger=file_mock_reason,
+                            file_mock_reason=file_mock_reason)
+
+    memory_mock_reason = _sector_memory_mock_reason(cache_key)
+    if memory_mock_reason or file_mock_reason:
+        return _repair_mock(trigger=memory_mock_reason or file_mock_reason,
+                            file_mock_reason=file_mock_reason)
 
     if _needs_legacy_migration(cache_key):
         _LEGACY_MIGRATION_AT[cache_key] = time.time()
         try:
-            return _finish(_cached_get(cache_key, _fetch, validate_fn=_validate_sectors,
-                                       source="eastmoney_sector", ttl=ttl, force=True,
-                                       trace=trace, meta_fn=_meta))
+            out = _finish(_cached_get(cache_key, _fetch, validate_fn=_validate_sectors,
+                                      source="eastmoney_sector", ttl=ttl, force=True,
+                                      trace=trace, meta_fn=_meta))
+            if out is not None and _has_mock_rows(out):
+                return _repair_mock(trigger="rows", file_mock_reason="rows")
+            return out
         except Exception:
             # 一次性安全刷新失败：继续走正常路径（有旧缓存就返回旧缓存）
             if trace is not None:
                 trace.pop("served", None)
             if captured.get("res") is None:
                 captured.clear()
-    return _finish(_cached_get(cache_key, _fetch, validate_fn=_validate_sectors,
-                               source="eastmoney_sector", ttl=ttl,
-                               trace=trace, meta_fn=_meta))
+    out = _finish(_cached_get(cache_key, _fetch, validate_fn=_validate_sectors,
+                              source="eastmoney_sector", ttl=ttl,
+                              trace=trace, meta_fn=_meta))
+    if out is not None and _has_mock_rows(out):
+        return _repair_mock(trigger="rows", file_mock_reason="rows")
+    return out
 
 
 def get_sector_flow(trace=None):
@@ -1179,21 +2122,7 @@ def get_sector_flow(trace=None):
         - 刷新失败仍返回旧数据，但元数据保持 unknown/stale，不冒充完整。
       合法的 5 行测试缓存同样不会被删，只会在下一次成功刷新时被真实数据替换。
     """
-    return _sector_cached_get("sector_flow", "flow", SECTOR_FLOW_TTL, trace=trace)
-
-
-def _get_market_change():
-    """获取真实大盘涨跌幅作为基准"""
-    try:
-        resp = requests.get("http://qt.gtimg.cn/q=sh000001",
-                          headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
-        resp.encoding = "gbk"
-        parts = resp.text.split("~")
-        if len(parts) > 32 and parts[32]:
-            return float(parts[32])
-    except:
-        pass
-    return -0.5  # 默认微跌
+    return _sector_cached_get(_cache_keys.build("sector_flow"), "flow", SECTOR_FLOW_TTL, trace=trace)
 
 
 # ==============================================================
@@ -1257,7 +2186,7 @@ def quote_cache_meta(stock_code):
       - last_fetch_status 最近一次真实抓取的结果：ok / failed / none
       - status            对外三态：live（本次真抓）/ cached（任何缓存来源）/ unavailable（无数据）
     """
-    key = f"quote_{stock_code}"
+    key = _cache_keys.build("quote", code=stock_code)
     meta = cache_meta(key)
     served = _QUOTE_SERVED.get(stock_code)
     attempt = _QUOTE_ATTEMPT.get(stock_code)
@@ -1294,7 +2223,7 @@ def get_stock_quote(stock_code) -> dict | None:
     返回的 18 个字段里不带任何元数据 —— 需要"这是不是缓存/多旧"时用 quote_cache_meta()，
     避免为了内部可观测性去改动前端 API 契约。
     """
-    key = f"quote_{stock_code}"
+    key = _cache_keys.build("quote", code=stock_code)
     provider = _providers.get("tencent_quote")
     trace: dict = {}                        # _cached_get 写入本次真实来源
 
@@ -1348,18 +2277,57 @@ def get_stock_money_flow(stock_code, days=20):
       f51 日期 / f52 主力净额 / f53 小单 / f54 中单 / f55 大单 / f56 超大单
     主力 = 大单 + 超大单（已对 13 只自选股逐日核对一致）
     返回 {dates, flows:{super_large,large,middle,small}, unit, is_mock}
-    接口失败返回 None → 路由显示"暂无数据"，不再随机兜底
+    接口失败返回 None → 路由显示“暂无数据”，不再随机兜底
+
+    S3-7A（P0-A）：缓存键带天数 —— `stockflow_hist_{code}_d{days}`。
+    5 天与 20 天在内存/SWR/single-flight/文件/休市/force 各层都是两个独立条目，
+    旧未 scoped 键 `stockflow_hist_{code}` 保留但不读取（参数未知，不猜口径）。
     """
+    key = _cache_keys.build("stockflow_hist", code=stock_code, days=days)
+    days = int(days)
+    captured = {}
+
     def fetch():
         # 请求与解析都在 Provider（services/data/providers/eastmoney_flow.py）：
         # klines 列序固定（不跟随 fields2）、元→亿、只取最近 days 行；失败返回 None，不补零不编日期。
         result = _providers.call("eastmoney_flow", mode="history",
                                  code=stock_code, days=days)
+        captured["res"] = result
         return result.data if result.ok() else None
 
-    return _cached_get(f"stockflow_hist_{stock_code}", fetch,
+    def _meta(value, ts):
+        """v2 旁路元数据：只记录这次抓取的事实，不写请求级 fetch_status。"""
+        res = captured.get("res")
+        dates = value.get("dates") if isinstance(value, dict) else None
+        rows = len(dates) if isinstance(dates, list) else None
+        completeness = "unknown"
+        if rows is not None:
+            completeness = "complete" if rows >= days else "partial"
+        asof, asof_source = "", "unknown"
+        if res is not None and getattr(res, "asof", ""):
+            asof, asof_source = str(res.asof), "provider"
+        elif isinstance(dates, list) and dates:
+            asof, asof_source = str(dates[-1]), "derived"
+        return {
+            "schema": _META_SCHEMA,
+            "cache_key": key,
+            "source": ((res.source if res is not None else "") or "eastmoney_flow"),
+            "completeness": completeness,
+            "rows": rows,
+            "total": days,
+            "missing": [],
+            "missing_pages": [],
+            "notes": [] if res is not None else ["no_provider_result"],
+            "duplicates": 0,
+            "fetched_at": float(ts),
+            "asof": asof,
+            "asof_source": asof_source,
+            "is_mock": bool(isinstance(value, dict) and value.get("is_mock")),
+        }
+
+    return _cached_get(key, fetch,
                        validate_fn=lambda x: bool(x and x.get("dates")),
-                       source="eastmoney", ttl=300)
+                       source="eastmoney", ttl=300, meta_fn=_meta)
 
 
 # ==============================================================
@@ -1474,7 +2442,8 @@ def _fin_values_finite(fin):
 
 def _fin_memory_invalid(stock_code):
     """内存里那条 F10 是否存在且非法（不存在 → False，不构成问题）。"""
-    entry = _IN_MEMORY_CACHE.get(f"fin_{stock_code}")
+    key = _cache_keys.build("fin", code=stock_code)
+    entry = _IN_MEMORY_CACHE.get(key)
     if not isinstance(entry, dict):
         return False
     return not _fin_values_finite(entry.get("data"))
@@ -1482,28 +2451,22 @@ def _fin_memory_invalid(stock_code):
 
 def _drop_fin_memory(stock_code):
     """只淘汰内存条目（含它自己的 _LAST_SUCCESS 时间）。文件缓存一个字不动。"""
-    key = f"fin_{stock_code}"
+    key = _cache_keys.build("fin", code=stock_code)
     with _CACHE_LOCK:
         had = _IN_MEMORY_CACHE.pop(key, None) is not None
         _LAST_SUCCESS.pop(key, None)
     return had
 
 
-def _drop_fin_file(stock_code):
-    """只淘汰 _data_cache.json 里的 fin_{code}（及其旁路元数据）。内存不动。"""
-    key = f"fin_{stock_code}"
-    with _CACHE_LOCK:
-        cache = _load_cache()
-        if key not in cache:
-            return False
-        cache.pop(key, None)
-        meta_store = cache.get(_META_NAMESPACE)
-        if isinstance(meta_store, dict):
-            meta_store.pop(key, None)
-            if not meta_store:
-                cache.pop(_META_NAMESPACE, None)
-        _save_cache(cache)
-    return True
+def _drop_fin_file(stock_code, expected_hash=None, expected_fetched_at=None):
+    """只淘汰 _data_cache.json 里的 fin_{code}（及其旁路元数据）。内存不动。
+
+    S3-7A r2：删除必须走 `_cache_delete_key()` 统一事务 —— 线程锁 + flock、
+    锁内重新加载、只删除与调用方验证过的那一份相同的条目。另一进程已经写入
+    的新财报（hash/时间不同）必须保留。返回是否真的删除并写盘成功。
+    """
+    return _cache_delete_key(_cache_keys.build("fin", code=stock_code), expected_hash,
+                             expected_fetched_at)
 
 
 def _fin_memory_snapshot(stock_code):
@@ -1511,7 +2474,8 @@ def _fin_memory_snapshot(stock_code):
 
     只读不删，也不改时间 —— 用于"文件缓存坏了、上游又不可达"时的降级回退。
     """
-    entry = _IN_MEMORY_CACHE.get(f"fin_{stock_code}")
+    key = _cache_keys.build("fin", code=stock_code)
+    entry = _IN_MEMORY_CACHE.get(key)
     if not isinstance(entry, dict):
         return None, None
     data = entry.get("data")
@@ -1674,7 +2638,7 @@ def _fin_legacy_label(status):
 
 def _fin_get_with_cache(stock_code, refresh, trace):
     """真正干活的部分：缓存读取、坏缓存淘汰、有界重抓、合法回退。状态写进 trace。"""
-    key = f"fin_{stock_code}"
+    key = _cache_keys.build("fin", code=stock_code)
     trace.setdefault("attempts", 0)
     trace.setdefault("cache_rejected", False)
 
@@ -1700,6 +2664,10 @@ def _fin_get_with_cache(stock_code, refresh, trace):
         finally:
             _FIN_TRACE_LOCAL.trace = prev
         trace["served"] = sub.get("served")
+        if "served_hash" in sub:
+            trace["served_hash"] = sub.get("served_hash")
+        if "served_fetched_at" in sub:
+            trace["served_fetched_at"] = sub.get("served_fetched_at")
         return value
 
     if _fin_memory_invalid(stock_code):
@@ -1714,7 +2682,8 @@ def _fin_get_with_cache(stock_code, refresh, trace):
         if served in ("memory", "stale"):
             _drop_fin_memory(stock_code)
         else:
-            _drop_fin_file(stock_code)
+            _drop_fin_file(stock_code, trace.get("served_hash"),
+                           trace.get("served_fetched_at"))
         trace["cache_rejected"] = True
         trace["cache_reason"] = f"缓存中的财报含 NaN/Infinity（来源 {served}），已淘汰该层"
         if served == "file_fallback":
@@ -1786,77 +2755,524 @@ def get_latest_financials(stock_code, refresh=False, trace=None):
     return fin
 
 
-def get_industry_pe(stock_code, refresh=False):
-    """动态获取行业平均 PE（东财三步链：个股→行业名 f127→suggest搜BK→板块PE f9×100）
+# ---- S3-5A：行业 PE 三步链的缓存有效性 + 最近一次诊断 ----------------------
+# Provider 只保证"这次三步走完的 PE"合法；历史 _data_cache.json 或进程内存里的
+# industry_pe_{code} 条目没经过新 Provider，可能是：
+#   1) pe 为 NaN/Infinity（严格 JSON 序列化会炸）；
+#   2) 忘了 /100 的原始 f9 —— 但只在**能证明它不是合法高 PE**时才拒绝；
+#   3) 结构被改坏（pe 是字符串/布尔/None）。
+#
+# r2（GPT 复审三项必改）：
+#   - 分层校验、分层淘汰：哪层坏删哪层，绝不再"两层一起删"；
+#   - 非法内存必须在进入 _cached_get 的 SWR 之前摘掉，否则会"后台刷一次 + 同步再抓一次"；
+#   - 不再用"经验上界 500"判定新抓取的数据：Provider 返回的值自带 pe_raw/f9_scale，
+#     能证明它就是 f9/100，550.01 这种合法高 PE 必须原样保留。
+_INDUSTRY_PE_LAST_DIAG = {}
 
-    失败降级到 INDUSTRY_PE_MAP 静态表；**表里没有就是 None**（不再默认 25 倍）。
-    返回值带 source/source_label/is_static，页面必须把静态值标成"参考值"。
+#: 只用于**没有来源信息**的历史缓存：超过它且没有 pe_raw/f9_scale 佐证的值，
+#: 无法区分"真实高 PE"和"忘了除以 100"，按可疑处理（尝试重抓，不直接当动态值）。
+#: 新抓取的数据不走这个阈值 —— 它们有 pe_raw + f9_scale 可以自证。
+PE_LEGACY_SUSPICIOUS = 500.0
+
+
+def _industry_pe_value_ok(value):
+    """形状校验：dict + pe 是有限正数（**不设上限**）。
+
+    r3：`float(10**400)` 会抛 OverflowError（不是 ValueError），
+    以前这类历史缓存会直接把异常抛到估值接口；这里一律按"非法数据"处理。
     """
-    def fetch():
-        market = "1" if stock_code.startswith(("6", "9")) else "0"
-        try:
-            # 1) 个股 → 行业名（f127，如"白酒Ⅱ"）
-            r = requests.get(
-                "https://push2.eastmoney.com/api/qt/stock/get",
-                params={"secid": f"{market}.{stock_code}", "fields": "f57,f127"},
-                headers=HEADERS, timeout=6)
-            d = r.json().get("data") or {}
-            ind_name = d.get("f127")
-            if not ind_name:
-                return None
-            # 2) 行业名 → 板块代码（suggest type=14 板块，取第一个 BK 开头）
-            r2 = requests.get(
-                "https://searchapi.eastmoney.com/api/suggest/get",
-                params={"input": ind_name, "type": "14", "count": "5"},
-                headers=HEADERS, timeout=6)
-            data = (r2.json().get("QuotationCodeTable") or {}).get("Data") or []
-            bk = next((it.get("Code") for it in data if str(it.get("Code") or "").startswith("BK")), None)
-            if not bk:
-                return None
-            # 3) 板块 → 动态 PE（f9，放大100倍）
-            r3 = requests.get(
-                "https://push2.eastmoney.com/api/qt/ulist.np/get",
-                params={"secids": f"90.{bk}", "fields": "f12,f14,f9"},
-                headers=HEADERS, timeout=6)
-            diff = (r3.json().get("data") or {}).get("diff") or []
-            if not diff:
-                return None
-            pe = diff[0].get("f9")
-            if not pe or pe <= 0:
-                return None
-            return {"pe": round(pe / 100, 2),
-                    "industry": ind_name,
-                    "source": "eastmoney",
-                    "source_label": "东方财富行业板块动态 PE（实时接口）",
-                    "is_static": False}
-        except Exception:
-            return None
+    if not isinstance(value, dict):
+        return False
+    pe = value.get("pe")
+    if isinstance(pe, bool) or not isinstance(pe, (int, float)):
+        return False
+    try:
+        num = float(pe)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(num) and num > 0
 
-    result = _cached_get(f"industry_pe_{stock_code}", fetch,
-                         validate_fn=lambda x: x is not None and x.get("pe"),
-                         source="eastmoney", ttl=3600, force=refresh)
-    if result and result.get("pe"):
-        return result
-    # 降级：静态映射表。⚠️ 只对表里有的股票生效；查不到就是 None，
-    # 不再默认 25 倍——用"全行业默认倍数"顶替，等于把"不知道"伪装成一个具体估值。
+
+def _industry_pe_provenance_ok(value):
+    """来源字段能否证明"pe 就是 f9/100"。
+
+    返回 True / False / None：
+      True  —— 两个来源字段都在，且 scale 等于接口口径 100、pe ≈ pe_raw/100；
+      False —— 有来源字段但不成立（口径错、类型错、非有限、只给了一个）；
+      None  —— 两个来源字段都没有（旧格式缓存），无法证明。
+
+    r3 修正两个口子（GPT 复现）：
+      1. 只校验 `pe ≈ pe_raw/scale` 会被"自带错误 scale"自证合法：
+         pe=2274、pe_raw=2274、f9_scale=1 竟然通过。口径必须**钉死**在 100；
+      2. 只提供 pe_raw 或只提供 f9_scale，属于"来源信息不完整"，不能算自证通过。
+    """
+    has_raw, has_scale = "pe_raw" in value, "f9_scale" in value
+    if not has_raw and not has_scale:
+        return None
+    if not (has_raw and has_scale):
+        return False                      # 不完整的来源信息不是证明
+    raw, scale = value.get("pe_raw"), value.get("f9_scale")
+    if isinstance(raw, bool) or isinstance(scale, bool):
+        return False
+    try:
+        raw_f, scale_f = float(raw), float(scale)
+        pe = float(value.get("pe"))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not (math.isfinite(raw_f) and math.isfinite(scale_f) and math.isfinite(pe)):
+        return False
+    if scale_f != F9_SCALE:               # 唯一合法口径：f9 放大 100 倍
+        return False
+    if raw_f <= 0:
+        return False
+    expected = raw_f / F9_SCALE
+    # 两位小数舍入（round(pe,2)）允许半个最小单位，再加一点浮点余量
+    return abs(expected - pe) <= 0.005 + 1e-9
+
+
+def _industry_pe_cache_problem(value):
+    """缓存条目有什么问题：""=可用，否则返回原因码（供诊断）。"""
+    if value is None:
+        return "absent"
+    if not _industry_pe_value_ok(value):
+        return "invalid_value"
+    prov = _industry_pe_provenance_ok(value)
+    if prov is False:
+        return "unit_mismatch"
+    if prov is None and float(value["pe"]) > PE_LEGACY_SUSPICIOUS:
+        return "legacy_unscaled_suspicious"
+    return ""
+
+
+def _industry_pe_cache_ok(value):
+    """缓存/新数据通用有效性（validate_fn 用）：形状 + 单位可自证。
+
+    注意：**没有 500 上界**。550.01 只要 pe_raw/f9_scale 自证一致就是合法值。
+    """
+    return _industry_pe_cache_problem(value) == ""
+
+
+def _drop_industry_pe_memory(stock_code):
+    """只淘汰这一只股票的内存条目（含该 key 的 _LAST_SUCCESS）。"""
+    key = _cache_keys.build("industry_pe", code=stock_code)
+    _IN_MEMORY_CACHE.pop(key, None)
+    _LAST_SUCCESS.pop(key, None)
+
+
+def _drop_industry_pe_file(stock_code, expected_hash=None, expected_fetched_at=None):
+    """只淘汰 _data_cache.json 里的 industry_pe_{code}，不碰内存、不碰别的 key。
+
+    S3-7A r2：与 fin/`_cache_update` 共用 `_cache_delete_key()` 事务；
+    其它键的并发更新不得被旧快照抹掉，同键新值不得被旧删除误删。
+    """
+    try:
+        return _cache_delete_key(_cache_keys.build("industry_pe", code=stock_code),
+                                 expected_hash, expected_fetched_at)
+    except Exception:
+        # 与旧行为一致：清理失败不能把估值请求打成 500；但绝不报告成功。
+        _note_cache_write(False, "write_failed",
+                          _cache_keys.build("industry_pe", code=stock_code))
+        return False
+
+
+def _industry_pe_memory_snapshot(stock_code):
+    """读内存条目：过校验才返回 (data, ts)，**不删、不改时间戳**。"""
+    entry = _IN_MEMORY_CACHE.get(_cache_keys.build("industry_pe", code=stock_code))
+    if not isinstance(entry, dict):
+        return None, None
+    data, ts = entry.get("data"), entry.get("time")
+    if not _industry_pe_cache_ok(data):
+        return None, None
+    return data, ts
+
+
+def _industry_pe_memory_fallback(stock_code):
+    """把合法内存包装成降级数据：保留原始抓取时间，明确标 stale + 来源 memory。"""
+    data, ts = _industry_pe_memory_snapshot(stock_code)
+    if not data:
+        return None
+    out = dict(data)
+    out["_asof"] = ts
+    out["_asof_known"] = ts is not None
+    out["_age_sec"] = round(time.time() - ts, 1) if ts else None
+    out["_stale"] = True
+    out["_stale_reason"] = "非本次网络结果（缓存回退）"
+    out["_fallback"] = "memory"
+    out["_source"] = "eastmoney"
+    return out
+
+
+def _industry_pe_trace_init(trace, stock_code):
+    """请求级状态对象的初值（只有调用方传 trace 时才有）。"""
+    trace.clear()
+    trace.update({
+        "stock_code": stock_code,
+        "fetch_status": "not_attempted",
+        "failed_step": None,
+        "field": None,
+        "http_status": None,
+        "error_type": None,
+        "served_from": "none",
+        "freshness": "unknown",
+        "fetched_at": None,
+        "is_static": False,
+        "cache_rejected": False,
+        "reason": "",
+        "bk_code": None,
+        "industry": None,
+        "pe": None,
+    })
+
+
+#: 三步链的原因文案 —— empty 是"没拿到"，failed 是"请求/解析出错"，两者不能混用
+_IP_STEP_EMPTY = {
+    1: "上游未返回行业分类（第 1 步）",
+    2: "上游未匹配到行业板块（第 2 步）",
+    3: "上游未返回行业 PE 数据（第 3 步）",
+}
+_IP_STEP_FAILED = {
+    1: "行业分类查询失败（第 1 步）",
+    2: "行业板块匹配失败（第 2 步）",
+    3: "行业 PE 获取失败（第 3 步）",
+}
+
+
+def _industry_pe_step_reason(fetch_status, step):
+    """按本次真实状态给原因：empty 不说"失败"，failed 不说"暂无"。"""
+    try:
+        step = int(step)
+    except (TypeError, ValueError):
+        return ""
+    if fetch_status == "empty":
+        return _IP_STEP_EMPTY.get(step, "")
+    if fetch_status == "failed":
+        return _IP_STEP_FAILED.get(step, "")
+    return ""
+
+
+#: 回退到旧缓存时的原因文案（S3-5B r4）：三种"本次没拿到新值"的原因不可混称。
+#:   failed        本次确实请求了上游，且请求/解析失败
+#:   empty         本次确实请求了上游，上游正常响应但没有数据
+#:   not_attempted 本次没有主动请求上游（同股并发等待共享构建、纯缓存命中）
+#: not_attempted 说"刷新失败"是诬告，说"未返回"会被误读成"已经请求过"。
+_IP_FALLBACK_REASON = {
+    "failed": "本次刷新失败，当前展示旧行业 PE",
+    "empty": "本次未返回行业 PE，当前展示旧缓存",
+    "not_attempted": "本次未单独请求上游，当前展示已有旧行业 PE",
+}
+_IP_FALLBACK_REASON_DEFAULT = "本次未取得新的行业 PE，当前展示已有旧行业 PE"
+
+#: ④ 无值时的旧业务 source_label（S3-5B r4）：随本次真实 fetch_status 走，
+#: 正常空返回不能写成"接口失败"。字段名、类型、存在性、对象结构均不变。
+_IP_UNAVAILABLE_LABEL = {
+    "failed": "行业 PE 不可用（东财接口失败，且该股票不在静态表内）",
+    "empty": "行业 PE 不可用（东财接口未返回该股票行业数据，且该股票不在静态表内）",
+    "not_attempted": "行业 PE 不可用（本次未单独请求东财接口，且该股票不在静态表内）",
+}
+_IP_UNAVAILABLE_LABEL_DEFAULT = "行业 PE 不可用（本次未取得可用行业数据，且该股票不在静态表内）"
+
+
+def _industry_pe_fallback_reason(fetch_status, step_text=""):
+    """回退文案按 failed / empty / not_attempted 三路分支，并附带步骤定位。"""
+    reason = _IP_FALLBACK_REASON.get(fetch_status, _IP_FALLBACK_REASON_DEFAULT)
+    if step_text:
+        reason += f"（{step_text}）"
+    return reason
+
+
+def _industry_pe_fetch_status(records):
+    """从"本线程"的 Provider 记录里取最近一次上游状态。
+
+    records 里带线程 id：后台 SWR 的记录不属于本次请求，
+    这样"后台先完成"也不会把前台改成 success（S3-4B 的坑）。
+    """
+    mine = [r for r in records if r[0] == threading.get_ident()]
+    if not mine:
+        return None, None
+    return mine[-1][1].get("status"), mine[-1][1]
+
+
+def get_industry_pe(stock_code, refresh=False, trace=None):
+    """动态获取行业平均 PE（东财三步链，S3-5A 迁入 Provider）
+
+    三步链实现见 services/data/providers/eastmoney_industry_pe.py：
+      第 1 步 push2.eastmoney.com/api/qt/stock/get       secid + f57,f127 → 行业名
+      第 2 步 searchapi.eastmoney.com/api/suggest/get    input=行业名 type=14 → BK 板块
+      第 3 步 push2.eastmoney.com/api/qt/ulist.np/get    secids=90.BKxxxx → f9/100 = PE
+
+    本函数只做三件事：调 Provider、沿用原 3600 s 缓存键、失败降级静态表。
+
+    `trace`（可选 dict）是 **本次请求自己的状态**（S3-5B），返回前写好：
+      fetch_status  success / empty / failed / not_attempted
+      served_from   network / memory / file / memory_fallback / file_fallback / static_map / none
+      freshness     fresh / stale / unknown
+      fetched_at    实际返回的动态数据原始抓取时间（epoch）；静态/无数据为 None
+      failed_step / field / http_status / error_type  上游失败定位（仅本次）
+      is_static / cache_rejected / reason / bk_code / industry / pe
+    不传 trace 时行为与 S3-5A 完全一致（模块级诊断照旧，仅排查用）。
+    """
+    global _INDUSTRY_PE_LAST_DIAG
+    if trace is not None:
+        _industry_pe_trace_init(trace, stock_code)
+    # 每次业务调用从空开始：诊断只描述"这一次"，不继承上一次的 problem/layer
+    _INDUSTRY_PE_LAST_DIAG = {}
+    key = _cache_keys.build("industry_pe", code=stock_code)
+    attempts = {"n": 0}          # 本次业务调用里真正打到 Provider 的次数（有界证明）
+    records = []                 # [(thread_id, {status,error})]：区分前台/后台 SWR
+
+    def fetch():
+        global _INDUSTRY_PE_LAST_DIAG
+        attempts["n"] += 1
+        res = _providers.call("eastmoney_industry_pe", stock_code)
+        records.append((threading.get_ident(), {
+            "status": res.status, "error": res.error,
+            "elapsed_ms": round(res.elapsed_ms or 0.0, 1),
+        }))
+        prev = _INDUSTRY_PE_LAST_DIAG or {}
+        diag = {
+            "stock_code": stock_code,
+            "status": res.status,
+            "ok": res.ok(),
+            "error": res.error,
+            "steps_done": (res.extra or {}).get("steps_done"),
+            "notes": list(res.notes or []),
+            "elapsed_ms": round(res.elapsed_ms or 0.0, 1),
+            "at": time.time(),
+            # 本次恢复请求成功也要保留"上一轮缓存被拒"的事实，别让成功把它冲掉
+            "cache_rejected": bool(prev.get("cache_rejected")),
+        }
+        if prev.get("bad_pe") is not None:
+            diag["bad_pe"] = prev.get("bad_pe")
+        if prev.get("problem"):
+            diag["problem"] = prev.get("problem")
+            diag["layer"] = prev.get("layer")
+        if res.status != "success" or not res.data:
+            _INDUSTRY_PE_LAST_DIAG = diag
+            return None
+        data = dict(res.data)
+        problem = _industry_pe_cache_problem(data)
+        if problem:
+            diag["status"] = "invalid"
+            diag["reason"] = f"Provider 返回的 pe 不可用（{problem}）：{data.get('pe')!r}"
+            _INDUSTRY_PE_LAST_DIAG = diag
+            return None
+        data.update({"source": "eastmoney",
+                     "source_label": "东方财富行业板块动态 PE（实时接口）",
+                     "is_static": False})
+        diag["pe"] = data["pe"]
+        diag["industry"] = data.get("industry")
+        diag["bk_code"] = data.get("bk_code")
+        _INDUSTRY_PE_LAST_DIAG = diag
+        return data
+
+    # 本次调用自己的"是否拒绝过缓存"：绝不能读模块级诊断（并发会串到别的股票）
+    rejected = {"flag": False}
+
+    # ① 进缓存层之前：非法/可疑内存必须先摘掉，避免 SWR 拿坏值当"旧数据"
+    mem_entry = _IN_MEMORY_CACHE.get(key)
+    prev_memory = mem_entry.get("data") if isinstance(mem_entry, dict) else None
+    if not _industry_pe_cache_ok(prev_memory):
+        prev_memory = None
+    mem_problem = ""
+    if isinstance(mem_entry, dict):
+        mem_problem = _industry_pe_cache_problem(mem_entry.get("data"))
+        if mem_problem:
+            rejected["flag"] = True
+            _drop_industry_pe_memory(stock_code)
+            _INDUSTRY_PE_LAST_DIAG = {
+                "stock_code": stock_code, "status": "invalid_cache",
+                "cache_rejected": True, "layer": "memory", "problem": mem_problem,
+                "bad_pe": (mem_entry.get("data") or {}).get("pe")
+                if isinstance(mem_entry.get("data"), dict) else None,
+                "reason": "内存行业 PE 缓存不可用，已在进入缓存层前摘除",
+                "at": time.time(),
+            }
+
+    cache_trace = {}
+    result = _cached_get(key, fetch, validate_fn=_industry_pe_cache_ok,
+                         source="eastmoney", ttl=3600, force=refresh, trace=cache_trace)
+    problem = _industry_pe_cache_problem(result)
+    served = cache_trace.get("served")
+
+    if problem and problem != "absent":
+        rejected["flag"] = True
+        # ② 只淘汰实际返回的那一层；网络刚抓到的值不删缓存（问题在解析，不在缓存）
+        if served in ("memory", "stale"):
+            _drop_industry_pe_memory(stock_code)
+            layer = "memory"
+        elif served in ("file", "file_fallback"):
+            _drop_industry_pe_file(stock_code, cache_trace.get("served_hash"),
+                                   cache_trace.get("served_fetched_at"))
+            layer = "file"
+        else:
+            layer = "network" if served == "network" else "none"
+        prev = _INDUSTRY_PE_LAST_DIAG or {}
+        prev.update({"status": "invalid_cache", "cache_rejected": True, "layer": layer,
+                     "problem": problem, "served_from": served,
+                     "bad_pe": result.get("pe") if isinstance(result, dict) else None,
+                     "reason": "行业 PE 缓存不可用（分层淘汰）"})
+        _INDUSTRY_PE_LAST_DIAG = prev
+
+        if layer == "file":
+            # 文件坏了：内存里若还有合法值，直接安全回退，不再额外打上游
+            fallback = _industry_pe_memory_fallback(stock_code)
+            if fallback:
+                _INDUSTRY_PE_LAST_DIAG["fallback"] = "memory"
+                result = fallback
+                served = "memory_fallback"
+            else:
+                # 只有"这次还没打过上游"时才允许一次有界重抓；否则会变成双请求
+                result = None if (refresh or attempts["n"] > 0) else _cached_get(
+                    key, fetch, validate_fn=_industry_pe_cache_ok,
+                    source="eastmoney", ttl=3600, force=True, trace=cache_trace)
+                if _industry_pe_cache_problem(result):
+                    result = None
+                else:
+                    served = cache_trace.get("served") or "network"
+        elif layer == "memory":
+            # 内存坏了：已摘除；本次若已经打过上游（refresh / 同步重抓），不再二次请求
+            if refresh or attempts["n"] > 0:
+                result = _industry_pe_memory_fallback(stock_code)
+                served = "memory_fallback" if result else "none"
+            else:
+                result = _cached_get(key, fetch, validate_fn=_industry_pe_cache_ok,
+                                     source="eastmoney", ttl=3600, force=True, trace=cache_trace)
+                if _industry_pe_cache_problem(result):
+                    fallback = _industry_pe_memory_fallback(stock_code)
+                    result = fallback
+                    served = "memory_fallback" if fallback else "none"
+                else:
+                    served = cache_trace.get("served") or "network"
+        else:
+            result = None
+            served = "none"
+
+    # ②.5 refresh/上游失败时，合法旧内存必须能安全回退（S3-5B：
+    #     "刷新失败，当前展示旧行业 PE"—— 不能因为是一次强制刷新就把旧值丢掉）
+    if not _industry_pe_cache_ok(result) and prev_memory and not (
+            isinstance(result, dict) and result.get("is_static")):
+        status_probe, _ = _industry_pe_fetch_status(records)
+        if status_probe in ("failed", "empty"):
+            result = dict(prev_memory)
+            # 回退必须带原始抓取时间，不能把"现在"当成这份旧数据的抓取时间
+            result["_asof"] = mem_entry.get("time")
+            result["_asof_known"] = result["_asof"] is not None
+            result["_stale"] = True
+            result["_stale_reason"] = (
+                "本次未返回行业 PE，展示的是上次成功的行业 PE"
+                if status_probe == "empty"
+                else "本次刷新失败，展示的是上次成功的行业 PE")
+            served = "memory_fallback"
+
+    # ③ 组装请求级状态
+    status_from_provider, rec = _industry_pe_fetch_status(records)
+    if status_from_provider is None:
+        fetch_status, err = "not_attempted", {}
+    else:
+        fetch_status = status_from_provider if status_from_provider in (
+            "success", "empty", "failed") else "failed"
+        err = rec.get("error") or {}
+
+    step_text = _industry_pe_step_reason(fetch_status, err.get("step"))
+    dynamic_ok = _industry_pe_cache_ok(result) and not (isinstance(result, dict) and result.get("is_static"))
+
+    def _finish(payload, served_from, reason, is_static=False, fetched_at=None,
+                freshness="unknown"):
+        if trace is None:
+            return payload
+        trace.update({
+            "fetch_status": fetch_status,
+            "failed_step": err.get("step"),
+            "field": err.get("field"),
+            "http_status": err.get("http_status"),
+            "error_type": err.get("type"),
+            "served_from": served_from,
+            "freshness": freshness,
+            "fetched_at": fetched_at,
+            "is_static": bool(is_static),
+            # 只看本次局部事件：别的股票、上一轮请求都不能借过来
+            "cache_rejected": bool(rejected["flag"]),
+            "reason": reason,
+            "bk_code": (payload or {}).get("bk_code") if isinstance(payload, dict) else None,
+            "industry": (payload or {}).get("industry") if isinstance(payload, dict) else None,
+            "pe": (payload or {}).get("pe") if isinstance(payload, dict) else None,
+        })
+        trace["price_source_ok"] = dynamic_ok
+        return payload
+
+    if dynamic_ok:
+        asof = result.get("_asof")
+        stale = bool(result.get("_stale"))
+        if served == "network":
+            served_from, freshness = "network", "fresh"
+            reason = "本次取得东方财富行业 PE"
+        elif served == "memory_fallback":
+            served_from, freshness = "memory_fallback", "stale"
+            reason = _industry_pe_fallback_reason(fetch_status, step_text)
+        elif served == "file_fallback":
+            served_from, freshness = "file_fallback", "stale"
+            reason = _industry_pe_fallback_reason(fetch_status, step_text)
+        elif served in ("memory", "stale"):
+            served_from = "memory"
+            freshness = "stale" if stale else "fresh"
+            reason = "行业 PE 来自本地缓存"
+        elif served == "file":
+            served_from = "file"
+            freshness = "stale" if stale else "fresh"
+            reason = "行业 PE 来自本地缓存"
+        else:
+            served_from, freshness = (served or "none"), ("stale" if stale else "unknown")
+            reason = "行业 PE 来自本地缓存"
+        _INDUSTRY_PE_LAST_DIAG.update({
+            "status": _INDUSTRY_PE_LAST_DIAG.get("status") or "cache_hit",
+            "served_from": served_from, "pe": result.get("pe"),
+        })
+        return _finish(result, served_from, reason,
+                       is_static=False, fetched_at=asof, freshness=freshness)
+
+    # ④ 静态降级 / 不可用
     static_pe = INDUSTRY_PE_MAP.get(stock_code)
     if static_pe:
-        return {"pe": static_pe,
-                "industry": "未知",
-                "source": "static_map",
-                "source_label": "内置静态行业 PE（人工估算，非实时，仅供参考）",
-                "is_static": True,
-                "asof": None}
-    return {"pe": None,
-            "industry": "未知",
-            "source": "unavailable",
-            "source_label": "行业 PE 不可用（东财接口失败，且该股票不在静态表内）",
-            "is_static": False,
-            "asof": None,
-            "reason": "没有真实行业 PE，不用默认倍数顶替"}
+        payload = {"pe": static_pe,
+                   "industry": "未知",
+                   "source": "static_map",
+                   "source_label": "内置静态行业 PE（人工估算，非实时，仅供参考）",
+                   "is_static": True,
+                   "asof": None}
+        # 诊断保留上游真实状态（empty/failed），只补"这次用了静态参考"
+        _INDUSTRY_PE_LAST_DIAG.update({"served_from": "static_map", "pe": static_pe,
+                                       "is_static": True})
+        reason = (f"{step_text}，当前展示人工静态参考 PE，非实时"
+                  if step_text else "动态行业 PE 不可用，当前展示人工静态参考 PE，非实时")
+        return _finish(payload, "static_map", reason, is_static=True,
+                       fetched_at=None, freshness="unknown")
+
+    payload = {"pe": None,
+               "industry": "未知",
+               "source": "unavailable",
+               "source_label": _IP_UNAVAILABLE_LABEL.get(
+                   fetch_status, _IP_UNAVAILABLE_LABEL_DEFAULT),
+               "is_static": False,
+               "asof": None,
+               "reason": "没有真实行业 PE，不用默认倍数顶替"}
+    _INDUSTRY_PE_LAST_DIAG.update({"served_from": "none", "is_static": False})
+    reason = (f"{step_text}，且该股票没有静态参考值" if step_text
+              else "行业 PE 不可用，且该股票没有静态参考值")
+    return _finish(payload, "none", reason, is_static=False,
+                   fetched_at=None, freshness="unknown")
 
 
-def get_stock_valuation(stock_code, refresh=False, trace=None):
+def get_industry_pe_diagnostic():
+    """最近一次行业 PE 三步链结果（**排查用**，不是请求级状态）。
+
+    包含 status（success/empty/failed/invalid_cache）、error.step、field、http_status、
+    layer（memory/file/network）与 problem。S3-5B 要把它换成请求级 trace 之后再接页面。
+    """
+    return dict(_INDUSTRY_PE_LAST_DIAG or {})
+
+
+def get_stock_valuation(stock_code, refresh=False, trace=None,
+                        industry_trace=None, industry_holder=None):
     """个股估值（refresh=True 时强制穿透行业PE/财报缓存重新拉取）
 
     2026-11：PE 缺失不再用行业 PE 顶替。
@@ -1870,7 +3286,15 @@ def get_stock_valuation(stock_code, refresh=False, trace=None):
 
     pe = quote.get("pe")
     pb = quote.get("pb")
-    ind = get_industry_pe(stock_code, refresh=refresh)
+    # S3-5B：行业 PE 的状态跟着"这次实际使用的那一份"走。
+    # industry_holder 让路由复用同一个 ind（避免 /api/valuation 再抓一次三步链），
+    # industry_trace 只写行业 PE 自己的字段，不动财报 trace。
+    ind = (get_industry_pe(stock_code, refresh=refresh, trace=industry_trace)
+           if industry_trace is not None
+           else get_industry_pe(stock_code, refresh=refresh))
+    if industry_holder is not None:
+        industry_holder["data"] = ind
+        industry_holder["trace"] = industry_trace
     industry_pe = ind["pe"]
     industry_name = ind.get("industry", "未知")
 
@@ -1996,64 +3420,22 @@ def _classify_market(classify, code, mkt_num):
 #  7. 指数历史K线（腾讯 - 用于EMA/斐波那契计算）
 # ==============================================================
 
+def get_index_history_result(index_code, days=30):
+    """指数历史 K 线结果（请求局部）：Provider 状态/时间随数据一起返回。
+
+    S3-6：只调用一次 Provider，不做缓存、不写模块级共享状态。
+    旧调用者请用 get_index_history()，它保持 list|None。
+    """
+    return _providers.call("tencent_kline", index_code, days)
+
+
 def get_index_history(index_code, days=30):
-    """获取指数历史K线"""
-    market = "sh" if index_code.startswith("0") or index_code.startswith("6") else "sz"
-    end = datetime.now().strftime("%Y-%m-%d")
-    start = (datetime.now() - timedelta(days=days * 2)).strftime("%Y-%m-%d")
-    
-    url = "http://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-    try:
-        resp = requests.get(url, params={"param": f"{market}{index_code},day,{start},{end},{days},qfq"},
-                          headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-        data = resp.json()
-        if not data.get("data"): return _mock_index_history(index_code, days) if ALLOW_MOCK_FALLBACK else None
-        
-        klines = (data["data"].get(f"{market}{index_code}", {}).get("day", []) or
-                  data["data"].get(f"{market}{index_code}", {}).get("qfqday", []))
-        if not klines or len(klines) < 5: return _mock_index_history(index_code, days) if ALLOW_MOCK_FALLBACK else None
-        
-        return [{"date": k[0], "open": round(float(k[1]), 2), "close": round(float(k[2]), 2),
-                 "high": round(float(k[3]), 2), "low": round(float(k[4]), 2),
-                 "volume": int(float(k[5])) if len(k) > 5 else 0} for k in klines]
-    except:
-        return _mock_index_history(index_code, days) if ALLOW_MOCK_FALLBACK else None
+    """获取指数历史 K 线（兼容入口）——只返回 list|None，旧调用者不变。"""
+    res = get_index_history_result(index_code, days)
+    return res.data if res.ok() else None
 
 
-def _mock_index_history(index_code, days=30):
-    """模拟历史K线兜底"""
-    market = "sh" if index_code.startswith("0") or index_code.startswith("6") else "sz"
-    try:
-        r = requests.get(f"http://qt.gtimg.cn/q={market}{index_code}",
-                        headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
-        r.encoding = "gbk"
-        parts = r.text.split("~")
-        cur_price = float(parts[3]) if len(parts) > 3 and parts[3] else 2000
-    except:
-        cur_price = 2000
-    
-    random.seed(index_code)
-    result = []
-    today = datetime.now()
-    price = cur_price * 0.85
-    
-    for i in range(days):
-        day = today - timedelta(days=(days - 1 - i))
-        while day.weekday() >= 5: day -= timedelta(days=1)
-        change = random.uniform(-0.03, 0.03)
-        price *= (1 + change)
-        result.append({"date": day.strftime("%Y-%m-%d"),
-                      "open": round(price * (1 - change * 0.3), 2),
-                      "close": round(price, 2),
-                      "high": round(price * (1 + abs(random.uniform(0, 0.02))), 2),
-                      "low": round(price * (1 - abs(random.uniform(0, 0.02))), 2),
-                      "volume": random.randint(5000000, 30000000),
-                      "is_mock": True})      # 模拟 K 线，禁止当真实行情用
-    return result
-
-
-
-def estimate_intrinsic_value(stock_quote, trace=None):
+def estimate_intrinsic_value(stock_quote, trace=None, industry_trace=None):
     """估算内在价值（PE 估算法）
 
     内在价值 = 年化 EPS × 行业 PE × VALUATION_SAFETY_MARGIN
@@ -2070,7 +3452,8 @@ def estimate_intrinsic_value(stock_quote, trace=None):
     price = stock_quote.get("price")
     code = stock_quote.get("code", "")
 
-    ind = get_industry_pe(code)
+    ind = (get_industry_pe(code, trace=industry_trace)
+           if industry_trace is not None else get_industry_pe(code))
     industry_pe = ind["pe"]
     industry_name = ind.get("industry", "未知")
 
@@ -2145,6 +3528,7 @@ def estimate_intrinsic_value(stock_quote, trace=None):
             "model_params": model_params,
             "financials": fin,
             "financials_status": fin_status,
+            "industry_pe_status": dict(industry_trace) if industry_trace is not None else None,
         }
 
     intrinsic = round(eps * industry_pe * VALUATION_SAFETY_MARGIN, 2)
@@ -2162,6 +3546,7 @@ def estimate_intrinsic_value(stock_quote, trace=None):
         "model_params": model_params,
         "financials": fin,
         "financials_status": fin_status,
+        "industry_pe_status": dict(industry_trace) if industry_trace is not None else None,
     }
 
 
@@ -2181,21 +3566,5 @@ def get_sector_valuation(trace=None):
     S3-3B：PB 全为 null 是上游真实口径（只记 notes=pb_unavailable:N），
     496 行对齐 total 时完整性仍然是 complete —— 不能因为字段缺失就把整份数据判成 partial。
     """
-    return _sector_cached_get("sector_valuation", "valuation", SECTOR_VALUATION_TTL,
-                              trace=trace)
-
-
-
-def _mock_sector_valuation():
-    """模拟板块估值"""
-    sectors = [("白酒",35,8),("银行",6,0.7),("保险",12,1.5),("证券",22,1.8),
-               ("半导体",60,5),("软件开发",55,4.5),("医药生物",40,4),("新能源",42,3.5),
-               ("光伏",35,3),("汽车整车",28,2.5),("家电",15,2.8),("食品饮料",30,6),
-               ("煤炭",8,1.2),("有色金属",18,2.5),("电力",22,1.8),("军工",55,3.5),
-               ("通信",32,2.8),("房地产",10,0.8),("化工",20,2.2),("机械设备",25,2.5)]
-    random.seed(datetime.now().strftime("%Y%m"))
-    return [{"name": n, "pe": round(p * random.uniform(0.7,1.3), 2),
-             "pb": round(q * random.uniform(0.8,1.2), 2),
-             "change": round(random.uniform(-3,3), 2),
-             "market_cap": round(random.uniform(500,30000), 2),
-             "is_mock": True} for n, p, q in sectors]   # 模拟估值，前端必须标"模拟数据"
+    return _sector_cached_get(_cache_keys.build("sector_valuation"), "valuation",
+                              SECTOR_VALUATION_TTL, trace=trace)

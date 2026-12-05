@@ -2,7 +2,7 @@
 
 # A股追踪系统 · Stock Market Tracker
 
-**零成本 · 无需外部数据库 · 免 API Key 的 A 股实时数据可视化系统**
+**零成本 · 无需外部数据库 · 免 API Key 的 A 股行情与资金流可视化系统（准实时，按缓存 TTL 刷新）**
 
 浏览器打开即用：资金流向 / 板块热力 / 估值分析 / AI 技术分析
 
@@ -15,7 +15,7 @@
 | 模块 | 说明 |
 |------|------|
 | 📊 **全市资金走向** | 大盘指数实时行情 + 主力/超大单/大单/中单/小单资金流向 |
-| 🗺️ **板块热力图** | 22 个行业板块涨跌幅 Treemap + 资金流入排行 |
+| 🗺️ **板块热力图** | 行业板块涨跌幅 Treemap + 资金流入排行（东财 clist 分页取全量，页大小上限 100） |
 | 💰 **个股资金追踪** | 搜索 A 股任意个股：实时行情 + 近 20 日资金流向趋势 + 实时主力动向 |
 | ⚖️ **估值偏离分析** | PE/PB 与**行业实时 PE**（东财板块实时数据）对比 + 内在价值估算 + **政策与事件（自动检索）** |
 | 📰 **财报 × 政策** | 最新季报（营收/净利同比/EPS/ROE）+ 个股政策事件（直接/业务相关/行业间接/待确认四档，带来源与证据） |
@@ -31,8 +31,10 @@
 > 免费公开行情接口在非交易时段/波动剧烈时经常抽风，本项目做了全套容错：
 
 - **三级缓存**：内存(8s TTL) → 文件(交易日快照) → 实时抓取，任何一层失败自动降级
-- **SWR 后台刷新 + single-flight**：页面永不白屏；同 key 并发请求合并为一次网络调用
+- **缓存信封 v2**：落盘为包含 `v/__data/fetched_at/asof/status` 的信封，旧裸值格式自动兼容；list 响应也带 `_asof/_stale`
+- **SWR 后台刷新 + single-flight**：页面永不白屏；同 key 并发请求合并为一次网络调用（**仅进程内**，跨进程/多 worker 未实现）
 - **数据诚信标注**：每个响应自动注入 `_asof`(数据时间) / `_source`(实时/缓存/上一交易日)，前端明示数据新旧
+- **交易日历三态**：`market_calendar.py` 按上交所年度日历判定交易日；日历缺失/来源未验证/年份未覆盖时返回「交易状态未知」（`is_trading=null`），不按星期几猜
 - **健康检查分离**：`/api/health`(进程活着) vs `/api/ready`(数据硬过期时 503)，便于挂监控
 - **多市场容错**：A股/港股/指数/基金行情，东方财富受限时自动切腾讯 + 模拟兜底
 - **AI 接口防护**：可选 token 校验 + 每分钟限流，防公网滥用
@@ -41,7 +43,7 @@
 
 ```
 routes.py (Controller)          data_service.py (DAO)
-  路由/参数/鉴权/限流      ←→   腾讯/东财/新浪 API、三级缓存、降级
+  路由/参数/鉴权/限流      ←→   services/data/providers/*（腾讯/东财）、三级缓存、降级
         ↓                            ↓
   templates/ (View)          chart_builder.py · technical.py · ai_analysis.py
   Jinja2 + ECharts             图表JSON · EMA/ZigZag/斐波那契 · DeepSeek 分析
@@ -62,6 +64,9 @@ stock-tracker/
 ├── config_local.py      # 个人配置(自选池/API Key, 不入库) ← 自行创建，可选
 ├── routes.py            # 路由层(25 个路由: 页面 5 + API 17 + 静态/健康检查)
 ├── data_service.py      # 数据层(缓存/single-flight/降级/多数据源/数据源统计)
+├── services/data/       # Provider 层：providers/（腾讯行情、东财资金流/板块/F10/行业PE、腾讯K线）
+│                        #   base.py(契约) · registry.py · normalizers.py
+│                        #   cache_envelope.py(缓存信封 v2) · cache_keys.py(键注册表)
 ├── chart_builder.py     # 图表层(原始数据 → ECharts JSON)
 ├── technical.py         # 技术指标(EMA/ZigZag/支撑压力/趋势线/斐波那契)
 ├── ai_analysis.py       # DeepSeek AI 分析(K线+指标 → 报告)
@@ -71,11 +76,12 @@ stock-tracker/
 ├── events_store.py      # SQLite 事件库(events / event_links / feed_seen)
 ├── event_feed.py        # 快讯采集(东财 + 新浪)
 ├── data_health.py       # 数据健康快照(只读缓存与 DB, 零外部请求)
-├── market_calendar.py   # 交易日历
+├── market_calendar.py   # 交易日历 v2：三态交易日/年度覆盖校验/上海时区/时段边界
 ├── templates/           # base/dashboard/market_flow/heatmap/stock_flow/valuation/ai
 ├── static/js/           # format.js(格式化) + app.js(总览/热力/数据健康) + valuation.js(估值+政策+画线)
 ├── scripts/             # events_cli.py(事件库CLI) + package_release.py(打包+密钥扫描)
-├── tests/               # 456 条离线单测（2026-11-08 实测）
+├── tests/               # 离线单测（2026-12-05 实测 1308 项）+ tests/fixtures/ 真实报文夹具
+├── market_calendar.json # 上交所 2026 年休市安排（schema=2，来源与发布日期写在文件内）
 └── requirements.txt     # 仅 flask + requests
 ```
 
@@ -105,9 +111,11 @@ python app.py
 ## 🧪 测试与打包
 
 ```bash
-# 单元测试（456 个用例，纯离线，不依赖 pytest；需先 pip install -r requirements.txt）
-# 覆盖：Flask 路由/认证、缓存 SWR、政策检索与关联、估值口径、打包密钥扫描、
-#       前端 JS（node 实跑 format.js / valuation.js 竞态）
+# 单元测试（2026-12-05 实测：1308 项 → 1304 通过 / 3 跳过 / 1 个既有网络依赖 error；不依赖 pytest）
+# 覆盖：Flask 路由/认证、缓存信封与键注册表、交易日历三态、Provider 契约、
+#       资金流对齐、政策检索与关联、打包密钥扫描、前端 JS（node 实跑）
+# 注意：test_policy_auto_analysis 的 profile 用例会访问真实外网，离线环境会 error；
+#       不要把它写成"全绿"。
 python3 -m unittest discover -s tests -v
 
 # 打发布包（排除 .git/.venv/__pycache__/config_local.py/*_cache.json，

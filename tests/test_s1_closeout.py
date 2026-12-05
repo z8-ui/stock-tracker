@@ -45,11 +45,15 @@ def index_text(price="3649.18", trade_time="20261106150000", name="上证指数"
 
 def flow_payload(rows=None):
     if rows is None:
-        rows = [{"f62": 3.2e8, "f66": 1.1e8, "f69": -2.0e7, "f72": 8.0e7, "f75": -5.0e7}]
+        rows = [{"f12": "000001", "f14": "上证指数",
+                 "f62": 3.2e8, "f66": 1.1e8, "f69": -2.0e7, "f72": 8.0e7, "f75": -5.0e7}]
     return json.dumps({"data": {"diff": rows}})
 
 
-ZERO_FLOW = [{"f62": 0, "f66": 0, "f69": 0, "f72": 0, "f75": 0}]
+ZERO_FLOW = [{"f12": "000001", "f14": "上证指数",
+              "f62": 0, "f66": 0, "f69": 0, "f72": 0, "f75": 0},
+             {"f12": "399001", "f14": "深证成指",
+              "f62": 0, "f66": 0, "f69": 0, "f72": 0, "f75": 0}]
 
 
 class Resp:
@@ -67,6 +71,21 @@ class Base(unittest.TestCase):
 
     SESSION = ("周末休市", False)
 
+    def _state(self, session_tuple=None):
+        """把旧的 (状态文案, bool) 夹具映射成 market_state() 的三态 dict。
+
+        S5-A-r2：data_health 不再读 `_market_status()` 的布尔值（那里是 refreshable），
+        三态必须从 `market_state()` 拿；夹具同步改成打桩 `data_health._market_state`。
+        """
+        status, trading = session_tuple or self.SESSION
+        return {
+            "status": status, "session": "morning" if trading else "non_trading",
+            "trading_day": bool(trading), "in_session": bool(trading),
+            "refreshable": bool(trading), "calendar_status": "ok",
+            "calendar_code": "", "calendar_detail": "", "calendar_trusted": True,
+            "timezone": "Asia/Shanghai", "now": "",
+        }
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self._cache = d._CACHE_FILE
@@ -77,6 +96,9 @@ class Base(unittest.TestCase):
         with d._CACHE_LOCK:
             d._IN_FLIGHT.clear()
         d._market_status = lambda: self.SESSION
+        self._patch_ms = mock.patch.object(data_health, "_market_state",
+                                           side_effect=self._state)
+        self._patch_ms.start()
         telemetry.reset()
         with d._CACHE_STATS_LOCK:
             for k in d.CACHE_STATS:
@@ -95,6 +117,7 @@ class Base(unittest.TestCase):
             d.SOURCE_STATS.clear()
             d.SOURCE_STATS.update(getattr(self, "_saved_sources", {}))
         self._patch_lt.stop()
+        self._patch_ms.stop()
         d._CACHE_FILE = self._cache
         d._market_status = self._status
         d._IN_MEMORY_CACHE.clear()
@@ -253,8 +276,14 @@ class TestTradingSessionFailures(Base):
         self.assertTrue(d._has_valid_data(dict(zeros)), "真实零值必须算有效数据")
         self.assertFalse(d._has_valid_data(dict(zeros, _flow_available=False)),
                          "没拿到记录的全零不能算有效")
-        self.assertFalse(d._has_valid_data(dict(zeros, index_price=0)),
-                         "没有指数价格不能算有效")
+        # S2-C：资金流与指数报价是两个源。报价失败（price=0/None）不能让
+        # 已成功拿到的资金记录变成"没有数据"。
+        self.assertTrue(d._has_valid_data(dict(zeros, index_price=0)),
+                        "报价失败不得让可用资金数据变为 empty")
+        self.assertTrue(d._has_valid_data(dict(zeros, index_price=None)))
+        # 旧缓存没有标记时仍按"至少一项非零"保守判断。
+        legacy = {k: v for k, v in zeros.items() if k != "_flow_available"}
+        self.assertFalse(d._has_valid_data(legacy))
 
 
 # ------------------------------------------------------------------ 6

@@ -134,6 +134,8 @@ class QuoteCacheCase(unittest.TestCase):
         d._QUOTE_ATTEMPT.clear()
         with d._CACHE_LOCK:
             d._IN_FLIGHT.clear()
+        # S3-7A：本类故意写过损坏缓存文件；只读闩锁是进程级的，测试之间必须复位
+        d.clear_cache_readonly()
         self.tmp.cleanup()
 
     # --- 工具：让腾讯请求可控并计数 ---

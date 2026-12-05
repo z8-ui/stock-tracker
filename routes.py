@@ -11,7 +11,7 @@ import re
 from data_service import (
     get_market_flow, get_sector_flow,
     get_stock_money_flow, get_stock_valuation, search_stock,
-    get_stock_quote, get_index_history, get_sector_valuation,
+    get_stock_quote, get_index_history_result, get_sector_valuation,
     get_stock_real_money_flow,
     estimate_intrinsic_value, INDUSTRY_PE_MAP, get_industry_pe,
     cache_meta, data_meta,
@@ -27,6 +27,7 @@ from chart_builder import (
     build_stock_flow_chart, build_valuation_chart
 )
 from config import APP_NAME, STOCK_WATCHLIST, VALUATION_WATCHLIST, DEEPSEEK_API_KEY
+from services.data.normalizers import secid as _secid
 
 bp = Blueprint("main", __name__)
 
@@ -222,7 +223,8 @@ def api_ready():
 
 @bp.route("/api/market-flow")
 def api_market_flow():
-    data = get_market_flow()
+    trace = {}
+    data = get_market_flow(trace=trace)
     chart = build_market_flow_chart(data)
     if chart:
         resp = {"code": 200, "data": chart}
@@ -234,8 +236,26 @@ def api_market_flow():
         # 数据自带 _stale（dict 型）时以它为准；格式化后的 asof 给前端显示
         resp["is_stale"] = bool((data or {}).get("_stale")) if isinstance(data, dict) and "_stale" in (data or {}) else meta["is_stale"]
         resp["asof"] = meta["asof"]
+        # S2：旧字段（is_stale/asof）保留兼容；可信度以 _cache 为准。
+        # v1 旧缓存没有 v2 元数据 → meta_status=missing、completeness/freshness=unknown，
+        # 不会被冒充成 complete/fresh。
+        if isinstance(data, dict):
+            resp["_cache"] = data_meta("market_flow", served_from=trace.get("served"),
+                                       trace=trace)
+            resp["coverage"] = {
+                "scope": "configured_indices",
+                "configured_indices": list(data.get("configured_indices") or []),
+                "configured_index_coverage": data.get("configured_index_coverage") or "unknown",
+                "full_market_coverage": "unknown",
+                "missing_indices": list(data.get("missing_indices") or []),
+            }
+        if trace.get("providers"):
+            resp["_providers"] = trace["providers"]
         return jsonify(resp)
-    return jsonify({"code": 500, "msg": "数据获取失败（非交易日或接口限制）"})
+    body = {"code": 500, "msg": "数据获取失败（资金源不可用，未用报价伪造合计）"}
+    if trace.get("providers"):
+        body["_providers"] = trace["providers"]
+    return jsonify(body), 500
 
 
 @bp.route("/api/heatmap")
@@ -277,12 +297,55 @@ def api_stock_quote():
     return jsonify({"code": 500, "msg": "数据获取失败"})
 
 
+def _parse_days_param(raw):
+    """HTTP `days` 参数 → 1–250 的 int；任何非法输入返回 None。
+
+    刻意不写 `int(raw)` 再比范围：Python 3.11+ 对 >4300 位的十进制字符串
+    会抛 ValueError（`Exceeds the limit ...`），在路由里就是未处理异常。
+    days 合法值最多 3 位，先卡长度既避免该异常，也让 4400 位输入走同一条
+    400 分支。
+    """
+    if raw is None:
+        return 20
+    if not isinstance(raw, str):
+        return None
+    if len(raw) > 3 or not raw.isascii() or not raw.isdigit():
+        return None
+    value = int(raw)
+    return value if 1 <= value <= 250 else None
+
+
 @bp.route("/api/stock-flow")
 def api_stock_flow():
-    """个股资金流向"""
+    """个股资金流向。
+
+    S3-7B S1：days 默认 20，只接受 1–250 的 ASCII 整数；非法值在进入
+    data_service/Provider 之前就返回 400，避免把错误口径写进缓存。
+
+    S1-hardening（P2-B）：
+      - 数字先卡长度（>3 位必然越界），再进 int()，4400 位数字不会再触发
+        解释器 `int` 位数上限异常；
+      - 代码与 days 分别预校验：非法代码报"代码不合法"，绝不误报成 days 非法；
+      - 参数预校验失败时 Provider 调用次数严格为 0，也不写缓存。
+    """
     code = request.args.get("code", "600519")
     name = request.args.get("name", "未知")
-    data = get_stock_money_flow(code)
+    raw_days = request.args.get("days")
+
+    days = _parse_days_param(raw_days)
+    if days is None:
+        return jsonify({"code": 400, "msg": "days 必须是 1-250 的整数"}), 400
+    try:
+        _secid(code, "stock")
+    except (TypeError, ValueError):
+        return jsonify({"code": 400, "msg": "股票代码不合法（需 6 位 A 股代码）"}), 400
+
+    try:
+        data = get_stock_money_flow(code, days=days)
+    except ValueError:
+        # days 已在上面校验；这里的 ValueError 只可能来自代码/参数，
+        # 不能再把它说成"days 非法"。
+        return jsonify({"code": 400, "msg": "股票代码或请求参数不合法"}), 400
     chart = build_stock_flow_chart(name, data)
     if chart:
         return jsonify({"code": 200, "data": chart})
@@ -305,9 +368,15 @@ def api_valuation():
     code = request.args.get("code", "600519")
     name = request.args.get("name", "未知")
     refresh = request.args.get("refresh", "") == "1"
-    data = get_stock_valuation(code, refresh=refresh)
-    # 动态行业 PE（东财板块实时，失败降级静态映射表）
-    ind = get_industry_pe(code, refresh=refresh)
+    # S3-5B：行业 PE 只取一次，图表和偏离度共用同一份快照；
+    # refresh=1 时也不会再执行第二组三步链。状态从这次调用的 trace 里读。
+    ind_holder, ind_trace = {}, {}
+    data = get_stock_valuation(code, refresh=refresh,
+                              industry_trace=ind_trace, industry_holder=ind_holder)
+    ind = ind_holder.get("data")
+    if ind is None:
+        # 行情缺失时 get_stock_valuation 提前返回，这里仍需要行业 PE 才能给出图表
+        ind = get_industry_pe(code, refresh=refresh, trace=ind_trace)
     chart = build_valuation_chart(name, data, industry_pe=ind["pe"])
     if chart:
         chart["industry_name"] = ind.get("industry", "未知")
@@ -316,6 +385,9 @@ def api_valuation():
         chart["industry_pe_source_label"] = ind.get("source_label", "")
         chart["industry_pe_is_static"] = bool(ind.get("is_static"))
         chart["industry_pe_asof"] = ind.get("_asof")
+        # S3-5B：本次请求自己的行业 PE 状态（来源 / 新鲜度 / 失败步骤），
+        # 与 industry_pe 业务值并列，不替换任何既有字段
+        chart["industry_pe_status"] = dict(ind_trace)
         # 透明化（P1-4）：行情时间/来源、财报期、偏离口径说明，全部随响应返回
         chart["quote_asof"] = data.get("_asof")
         chart["quote_source"] = data.get("_source", "")
@@ -398,14 +470,43 @@ def api_ai_analysis():
     return jsonify({"code": 200, "data": result})
 
 
+def _index_error_msg(res, code):
+    """把 Provider 状态转成受控中文；不泄漏 URL/cause/内部字段。"""
+    err = res.error or {}
+    if err.get("field") == "code":
+        return f"不支持的指数代码（{str(code)[:20]}）"
+    if res.status == "empty":
+        for note in (res.notes or []):
+            text = str(note)
+            if text.startswith("insufficient_bars:"):
+                n = text.split(":", 1)[1]
+                return f"暂无足够指数K线数据（仅 {n} 根，至少 5 根）"
+        return "暂无指数K线数据（上游返回空）"
+    etype = err.get("type") or ""
+    if etype == "ProviderTimeout":
+        return "指数K线获取失败（上游超时）"
+    if etype == "ProviderNetworkError":
+        return "指数K线获取失败（网络不可用）"
+    if err.get("http_status"):
+        return f"指数K线获取失败（上游 HTTP {err['http_status']}）"
+    if etype == "ProviderFormatError":
+        return "指数K线获取失败（上游数据格式异常）"
+    return "指数K线获取失败"
+
+
 @bp.route("/api/index-analysis")
 def api_index_analysis():
     """指数技术分析（EMA20偏离度、斐波那契）"""
     code = request.args.get("code", "000688")
     name = request.args.get("name", "科创50")
-    klines = get_index_history(code, 40)
-    if not klines:
-        return jsonify({"code": 500, "msg": "获取指数数据失败"})
+    res = get_index_history_result(code, 40)
+    if not res.ok():
+        return jsonify({
+            "code": 500,
+            "msg": _index_error_msg(res, code),
+            "fetch_status": res.dimensions()["fetch_status"],
+        })
+    klines = res.data
     
     closes = [k["close"] for k in klines]
     highs = [k["high"] for k in klines]
@@ -426,7 +527,8 @@ def api_index_analysis():
     recent_high = max(highs[-10:])
     recent_low = min(lows[-10:])
     fib = calc_fibonacci_levels(recent_high, recent_low, price=closes[-1] if closes else None)
-    
+
+    data_asof = res.asof if re.fullmatch(r"\d{4}-\d{2}-\d{2}", res.asof or "") else None
     return jsonify({
         "code": 200,
         "data": {
@@ -438,6 +540,7 @@ def api_index_analysis():
             "fibonacci": fib,
             "is_mock": bool(any(k.get("is_mock") for k in klines)),
             "asof": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "data_asof": data_asof,
             "source": "tencent"
         }
     })
@@ -494,7 +597,7 @@ def api_sector_valuation():
         is_mock = any(bool(s.get("is_mock")) for s in data if isinstance(s, dict))
         resp = jsonify({"code": 200, "data": data, "is_mock": is_mock})
         return _attach_data_headers(resp, meta)
-    resp = jsonify({"code": 500, "msg": "获取板块估值失败（接口未返回，未启用模拟兜底）"})
+    resp = jsonify({"code": 500, "msg": "获取板块估值失败（上游未返回数据）"})
     return _attach_data_headers(resp, meta)
 
 
@@ -505,8 +608,9 @@ def api_intrinsic_value():
     quote = get_stock_quote(code)
     if not quote:
         return jsonify({"code": 500, "msg": "获取数据失败"})
-    iv = estimate_intrinsic_value(quote)
-    # estimate_intrinsic_value 内部为自己的请求生成了状态，这里只是原样带出
+    # S3-5B：行业 PE 请求级状态由本次调用产生，随响应带出（不读模块级诊断）
+    iv_trace = {}
+    iv = estimate_intrinsic_value(quote, industry_trace=iv_trace)
     return jsonify({"code": 200, "data": iv})
 
 

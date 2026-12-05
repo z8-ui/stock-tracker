@@ -23,6 +23,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import data_service as d                                              # noqa: E402
+try:                                                                   # 测试进程禁止真实网络
+    import offline_guard                                              # noqa: E402
+except ImportError:                                                   # `-m unittest tests.x`
+    from tests import offline_guard                                   # noqa: E402
+
+
+def setUpModule():                                                     # 本模块内禁止真实网络
+    offline_guard.install()
+
+
+def tearDownModule():
+    offline_guard.stop()
 from services.data.base import ProviderResult                         # noqa: E402
 from services.data.providers.eastmoney_f10 import (                    # noqa: E402
     EastMoneyF10Provider, PROVIDER_NAME,
@@ -75,13 +87,18 @@ class StatusTestBase(unittest.TestCase):
         d._IN_MEMORY_CACHE.clear()
         d._LAST_SUCCESS.clear()
         d._FIN_LAST_DIAG.clear()
+        # S3-7A：惰性迁移节流是模块级状态，用例之间必须复位，否则同一 key
+        # 的“首次访问触发迁移 / 冷却期内不触发”会改变本用例走的读路径。
+        d._LEGACY_MIGRATION_AT.clear()
         self.calls = []
 
     def tearDown(self):
+        d.wait_background(2.0)      # 先等 SWR 收尾，避免孤儿线程写下一个用例的缓存
         d._CACHE_FILE = self._orig_file
         d._IN_MEMORY_CACHE.clear()
         d._LAST_SUCCESS.clear()
         d._FIN_LAST_DIAG.clear()
+        d._LEGACY_MIGRATION_AT.clear()
         if os.path.exists(self.tmp.name):
             os.remove(self.tmp.name)
 

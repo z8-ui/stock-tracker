@@ -5,6 +5,7 @@
 """
 
 import datetime as _dt
+import math
 
 
 def to_float(value, default=None):
@@ -155,7 +156,30 @@ def secid(code, kind="stock"):
 
 
 def yuan_to_yi(value):
-    """金额字段：元 → 亿元（两位小数）。缺失抛 ValueError，绝不默认 0。"""
+    """金额字段：元 → 亿元（两位小数）。缺失/非法抛 ValueError，绝不默认 0。
+
+    S2-r2 P1-A：金额必须是**有限实数**。
+    - `float("NaN")` / `float("Infinity")` / `-Infinity` 全部拒绝；
+    - `bool` 拒绝（`float(True)` 会静默变成 1 元）；
+    - 其它类型、空串、无法解析的字符串拒绝。
+    调用方（Provider）捕获 ValueError 后把该指数记为缺失金额，不参与合计。
+    """
     if value is None or value == "":
         raise ValueError("missing monetary field")
-    return round(float(value) / 100_000_000, 2)
+    if isinstance(value, bool):
+        raise ValueError("boolean is not a monetary value")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError("missing monetary field")
+        try:
+            number = float(text)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("unparseable monetary value") from exc
+    elif isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        raise ValueError("unsupported monetary type: %s" % type(value).__name__)
+    if not math.isfinite(number):
+        raise ValueError("non-finite monetary value: %r" % (value,))
+    return round(number / 100_000_000, 2)

@@ -37,14 +37,40 @@ def tencent(price="3649.18", when="20261106150000", change="-1.10"):
     return Resp("~".join(parts))
 
 
+def with_codes(rows, codes=("000001", "399001")):
+    """回放 2026-11-08 真实报文前补 f12/f14（数值一个不动）。
+
+    旧报文是在请求字段还没有 f12/f14 时采的；S2 起请求包含它们，真实响应会自带。
+    这里按**采集顺序**补代码只用于回放数值，对齐逻辑本身由 S2 专项的
+    「乱序/重复/多返回」受控报文单独证明。
+    """
+    names = {"000001": "上证指数", "399001": "深证成指"}
+    out = json.loads(json.dumps(rows))
+    for row, code in zip(out, codes):
+        row.setdefault("f12", code)
+        row.setdefault("f14", names.get(code, ""))
+    return out
+
+
 def em(rows):
     return Resp(json.dumps({"rc": 0, "data": {"diff": rows}}))
 
 
 def one(**fields):
-    """一条指数快照：默认给全 5 个金额字段，按需覆盖。"""
-    row = {"f62": 5.0e8, "f66": 2.0e8, "f72": 3.0e8, "f78": 1.5e8, "f84": -6.5e8,
+    """一条指数快照：默认给全 5 个金额字段，按需覆盖。
+
+    S2-A：对齐只认 f12。受控报文必须带代码；默认是上证指数，
+    需要第二条指数时传 code="399001"（会被映射成 f12）。
+    """
+    row = {"f12": "000001", "f14": "上证指数",
+           "f62": 5.0e8, "f66": 2.0e8, "f72": 3.0e8, "f78": 1.5e8, "f84": -6.5e8,
            "f69": -117, "f75": -145, "f81": 48, "f87": 214}
+    code = fields.pop("code", None)
+    name = fields.pop("name", None) or fields.pop("f14", None)
+    if code is not None:
+        row["f12"] = str(code)
+    if name is not None:
+        row["f14"] = name
     row.update(fields)
     for k in list(row):
         if row[k] is None:
@@ -116,7 +142,8 @@ class TestFieldMapping(Base):
 
     def test_real_zero_kept(self):
         """6. 真实零值保留为 0.0，而不是 None。"""
-        out = self.run_flow([{"f62": 0, "f66": 0, "f72": 0, "f78": 0, "f84": 0}])
+        out = self.run_flow([{"f12": "000001", "f14": "上证指数",
+                              "f62": 0, "f66": 0, "f72": 0, "f78": 0, "f84": 0}])
         self.assertEqual([out[k] for k in ("main_force", "super_large", "large_order",
                                            "middle_order", "small_order")],
                          [0.0, 0.0, 0.0, 0.0, 0.0])
@@ -126,7 +153,8 @@ class TestFieldMapping(Base):
 class TestMissingFields(Base):
     def test_missing_middle_small_is_unknown_not_zero(self):
         """7a. 没有 f78/f84：中单/小单是"未知"，不是 0，更不能退回占比。"""
-        row = {"f62": 5.0e8, "f66": 2.0e8, "f72": 3.0e8, "f69": -117, "f75": -145}
+        row = {"f12": "000001", "f14": "上证指数",
+               "f62": 5.0e8, "f66": 2.0e8, "f72": 3.0e8, "f69": -117, "f75": -145}
         out = self.run_flow([row])
         self.assertIsNone(out["middle_order"])
         self.assertIsNone(out["small_order"])
@@ -156,8 +184,9 @@ class TestMissingFields(Base):
 
 class TestAggregation(Base):
     def test_two_indexes_summed(self):
-        """8. 多条指数快照按字段累加。"""
-        out = self.run_flow([one(), one(f62=1.0e8, f66=5.0e7, f72=5.0e7,
+        """8. 两条指定指数快照按字段累加（代码不同，不当作重复）。"""
+        out = self.run_flow([one(), one(code="399001", f14="深证成指",
+                                       f62=1.0e8, f66=5.0e7, f72=5.0e7,
                                        f78=2.0e7, f84=8.0e7)])
         self.assertEqual(out["main_force"], 6.0)
         self.assertEqual(out["super_large"], 2.5)
@@ -197,8 +226,10 @@ class TestRealPayloadReplay(Base):
             self.tc_text = f.read()
 
     def test_real_snapshot_is_conserved(self):
+        rows = with_codes(json.loads(self.em_text)["data"]["diff"])
+
         def fake(url, **kw):
-            return Resp(self.tc_text) if "gtimg" in url else Resp(self.em_text)
+            return Resp(self.tc_text) if "gtimg" in url else em(rows)
         with mock.patch.object(d.requests, "get", side_effect=fake):
             out = d.get_market_flow()
         self.assertEqual(out["date"], "20261106")
@@ -207,6 +238,8 @@ class TestRealPayloadReplay(Base):
         self.assertEqual(out["large_order"], -291.77)
         self.assertEqual(out["middle_order"], 45.83, "真实报文：中单 = f78 合计 45.83 亿")
         self.assertEqual(out["small_order"], 479.15, "真实报文：小单 = f84 合计 479.15 亿")
+        self.assertEqual(out["configured_index_coverage"], "complete")
+        self.assertEqual(out["full_market_coverage"], "unknown")
         self.assertAlmostEqual(out["main_force"] + out["middle_order"] + out["small_order"],
                                0.0, delta=0.05)
         self.assertAlmostEqual(out["super_large"] + out["large_order"],

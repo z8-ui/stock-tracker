@@ -14,10 +14,15 @@
     不是"这个源返回了什么"。Provider 只保证结构完整（字段数够）。
 """
 
+import math
+import re
+from datetime import date, datetime, timedelta
+
 import requests
 
 from ..base import Provider
-from ..exceptions import ProviderEmpty, ProviderNetworkError, ProviderFormatError, ProviderTimeout
+from ..exceptions import (ProviderEmpty, ProviderNetworkError, ProviderFormatError,
+                          ProviderTimeout, ProviderStepError)
 from ..normalizers import split_tencent_snapshot, parse_trade_time, market_prefix
 
 # 传输层门槛（历史值，保持不动）：少于 51 个片段就当报文明显被截断、连请求都不该算成功。
@@ -168,3 +173,160 @@ class TencentQuoteProvider(Provider):
         if quote["turnover"] is not None:
             quote["turnover"] = round(quote["turnover"] / 10000, 2)
         return {f: quote[f] for f in self.QUOTE_FIELDS}
+
+
+# ==============================================================
+#  指数日 K（腾讯 web.ifzq fqkline）
+# ==============================================================
+
+# 腾讯 fqkline 的指数前缀是**显式表**，不能复用：
+#   - normalizers.INDEX_SECIDS 是东财 secid（北证 0.899050），不是 sh/sz/bj；
+#   - market_prefix() 只特判 000001，000688 会落到 sz；
+#   - stock_market() 是股票代码段规则，指数不适用。
+# LIVE 2026-11-13：000001/000688/000300 只有 sh 有数据；399001/399006 只有 sz；
+# 899050 只有 bj 有数据（且腾讯只返回 1 根，见 S3-6 评审包）。
+TENCENT_INDEX_PREFIX = {
+    "000001": "sh",   # 上证指数
+    "000016": "sh",   # 上证50
+    "000300": "sh",   # 沪深300
+    "000688": "sh",   # 科创50
+    "000905": "sh",   # 中证500
+    "399001": "sz",   # 深证成指
+    "399005": "sz",   # 中小板指
+    "399006": "sz",   # 创业板指
+    "899050": "bj",   # 北证50
+}
+
+KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+MIN_KLINE_BARS = 5
+
+
+class TencentKlineProvider(Provider):
+    """腾讯指数日 K Provider（单源、单次 GET、无缓存/无重试）。"""
+
+    name = "tencent_kline"
+    kind = "kline"
+    timeout = 10.0
+
+    def _prefix(self, code):
+        code = str(code or "").strip()
+        if not re.fullmatch(r"\d{6}", code):
+            raise ProviderStepError(self.name, f"指数代码必须是 6 位数字：{code!r}",
+                                    field="code", status="failed")
+        prefix = TENCENT_INDEX_PREFIX.get(code)
+        if not prefix:
+            raise ProviderStepError(self.name, f"不支持的指数代码：{code}",
+                                    field="code", status="failed")
+        return code, prefix
+
+    def request(self, code, days=30):
+        code, prefix = self._prefix(code)
+        if isinstance(days, bool):
+            raise ProviderStepError(self.name, "days 必须是整数", field="days", status="failed")
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            raise ProviderStepError(self.name, "days 必须是整数", field="days", status="failed")
+        if not 1 <= days <= 250:
+            raise ProviderStepError(self.name, "days 必须在 1..250", field="days", status="failed")
+
+        end = date.today().isoformat()
+        start = (date.today() - timedelta(days=days * 2)).isoformat()
+        param = f"{prefix}{code},day,{start},{end},{days},qfq"
+        try:
+            resp = requests.get(KLINE_URL, params={"param": param}, headers=UA,
+                                timeout=self.timeout)
+        except requests.Timeout as e:
+            raise ProviderTimeout(self.name, f"请求超时（>{self.timeout}s）",
+                                  url=KLINE_URL, cause=e)
+        except requests.RequestException as e:
+            raise ProviderNetworkError(self.name, "网络请求失败", url=KLINE_URL, cause=e)
+        if resp.status_code != 200:
+            raise ProviderStepError(self.name, f"上游 HTTP {resp.status_code}",
+                                    http_status=resp.status_code, field="http", status="failed")
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise ProviderFormatError(self.name, "响应不是合法 JSON", url=KLINE_URL, cause=e)
+
+    def _num(self, raw, label, row_no, positive=True):
+        if isinstance(raw, bool) or raw is None:
+            raise ProviderFormatError(self.name, f"第 {row_no} 行 {label} 非法：{raw!r}")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            raise ProviderFormatError(self.name, f"第 {row_no} 行 {label} 不是数字：{raw!r}")
+        if not math.isfinite(val):
+            raise ProviderFormatError(self.name, f"第 {row_no} 行 {label} 不是有限数：{raw!r}")
+        if positive and val <= 0:
+            raise ProviderFormatError(self.name, f"第 {row_no} 行 {label} 必须为正数：{raw!r}")
+        return val
+
+    def normalize(self, raw, code=None, days=30):
+        code, prefix = self._prefix(code)
+        if not isinstance(raw, dict):
+            raise ProviderFormatError(self.name, "响应顶层不是 JSON 对象")
+        data = raw.get("data")
+        if data is None:
+            return [], "", {"notes": ["no_rows"]}
+        if not isinstance(data, dict):
+            raise ProviderFormatError(self.name, "响应 data 不是对象")
+        node = data.get(f"{prefix}{code}")
+        if node is None:
+            return [], "", {"notes": ["no_rows"]}
+        if not isinstance(node, dict):
+            raise ProviderFormatError(self.name, "指数节点不是对象")
+        rows = node.get("day") or node.get("qfqday") or []
+        if not rows:
+            return [], "", {"notes": ["no_rows"]}
+        if not isinstance(rows, list):
+            raise ProviderFormatError(self.name, "day/qfqday 不是数组")
+        if len(rows) < MIN_KLINE_BARS:
+            return [], "", {"notes": [f"insufficient_bars:{len(rows)}"]}
+
+        out = []
+        prev_date = None
+        for i, row in enumerate(rows, 1):
+            if not isinstance(row, (list, tuple)) or len(row) < 6:
+                raise ProviderFormatError(self.name, f"第 {i} 行字段不足 6 列")
+            ds = str(row[0]).strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", ds):
+                raise ProviderFormatError(self.name, f"第 {i} 行日期格式非法：{ds!r}")
+            try:
+                d = datetime.strptime(ds, "%Y-%m-%d").date()
+            except ValueError:
+                raise ProviderFormatError(self.name, f"第 {i} 行日期不是真实日期：{ds!r}")
+            if prev_date is not None and d <= prev_date:
+                raise ProviderFormatError(
+                    self.name, f"第 {i} 行日期未严格递增/重复：{ds!r} <= {prev_date.isoformat()}")
+            prev_date = d
+
+            o = self._num(row[1], "open", i)
+            c = self._num(row[2], "close", i)
+            h = self._num(row[3], "high", i)
+            l = self._num(row[4], "low", i)
+            if h < l:
+                raise ProviderFormatError(self.name, f"第 {i} 行 high < low：{h} < {l}")
+            if not (l <= o <= h) or not (l <= c <= h):
+                raise ProviderFormatError(
+                    self.name, f"第 {i} 行 open/close 超出 low..high：{row[1:5]!r}")
+
+            vol_raw = row[5]
+            if vol_raw is None or str(vol_raw).strip() == "":
+                volume = None
+            else:
+                v = self._num(vol_raw, "volume", i, positive=False)
+                if v < 0:
+                    raise ProviderFormatError(self.name, f"第 {i} 行 volume 不能为负：{vol_raw!r}")
+                volume = int(v)
+
+            out.append({
+                "date": ds,
+                "open": round(o, 2),
+                "close": round(c, 2),
+                "high": round(h, 2),
+                "low": round(l, 2),
+                "volume": volume,
+            })
+
+        return out, out[-1]["date"], {"rows": len(out)}

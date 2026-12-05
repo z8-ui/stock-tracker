@@ -36,34 +36,45 @@ def _is_test_key(k):
     return str(k).split("_")[0] in ("test", "swr", "sf") or str(k) in ("k", "same")
 
 
-def _session():
-    """当前交易状态（'周末休市' / '交易中' / ...）与是否盘中。取不到就返回空。"""
+def _market_state():
+    """三态市场状态（不联网）。取不到时全部按 unknown 处理，绝不默认为"在交易"。"""
     try:
-        status, is_trading = data_service._market_status()
-        return str(status or ""), bool(is_trading)
-    except Exception:
-        return "", False
-
-
-def _last_trading_day(today=None, lookback=20):
-    """最近一个交易日（YYYYMMDD）。休市期间用它判断"这份数据是不是最近交易日的"。
-
-    只看日历，不猜数据：今天就是交易日则返回今天，否则往回找。
-    """
-    from datetime import date, timedelta
-    from market_calendar import load_calendar, is_trading_day
-    try:
-        cal = load_calendar()
-        if today is None:
-            today = date.today()
-        for i in range(0, lookback + 1):
-            d = today - timedelta(days=i)
-            ok, _why = is_trading_day(d, cal)
-            if ok:
-                return d.strftime("%Y%m%d")
+        st = data_service.market_state()
+        if isinstance(st, dict):
+            return st
     except Exception:
         pass
-    return ""
+    return {"status": "", "session": "unknown", "trading_day": None,
+            "in_session": False, "refreshable": True,
+            "calendar_status": "", "calendar_code": "", "now": ""}
+
+
+def _session():
+    """当前交易状态文案 + 三态交易日（True/False/None）。取不到时 (\"\", None)。"""
+    st = _market_state()
+    return str(st.get("status") or ""), st.get("trading_day")
+
+
+def _last_trading_day_info(today=None):
+    """最近交易日信息（date/code/reason）。无法确认时 date=None，不猜。
+
+    走 `market_calendar.last_trading_day_info()`：它用三态日历与 Asia/Shanghai 日期，
+    未覆盖年份会停在第一处 None，不再用旧 `is_trading_day()` 的星期几推断。
+    """
+    from market_calendar import last_trading_day_info
+    try:
+        info = last_trading_day_info(today)
+    except Exception:
+        return {"date": None, "code": "calendar_unavailable", "reason": ""}
+    if not isinstance(info, dict):
+        return {"date": None, "code": "calendar_unavailable", "reason": ""}
+    return info
+
+
+def _last_trading_day(today=None):
+    """最近一个交易日（YYYYMMDD）。无法确认返回 None（不是空串、不是猜出来的日期）。"""
+    d = _last_trading_day_info(today).get("date")
+    return d.strftime("%Y%m%d") if d else None
 
 
 def _fmt_date8(v):
@@ -116,10 +127,15 @@ def _closed_recent(at, expected):
 
 
 def _entry_status(at):
-    """缓存条目的状态：交易时段按年龄；休市时段按"是否最近交易日之后抓的"。"""
+    """缓存条目的状态：交易时段按年龄；**确认休市**时按"是否最近交易日之后抓的"。
+
+    交易日未知（None）不走休市口径：那份缓存无法被证明"只是周末不更新"，
+    按年龄如实给状态，不替它开脱。
+    """
     status, why = _age_status(at)
-    session, is_trading = _session()
-    if not is_trading and session and status == STALE and _closed_recent(at, _last_trading_day()):
+    session, trading_day = _session()
+    if (trading_day is False and session and status == STALE
+            and _closed_recent(at, _last_trading_day())):
         return CACHED, "%s：数据停在最近交易日，属正常不更新（不是故障）" % session
     return status, why
 
@@ -180,15 +196,24 @@ def _cache_row(module, entries, prefixes, label):
 
 
 def _market_row(entries):
-    """市场资金：休市时展示最近交易日数据 ≠ 过期；数据日期落后于最近交易日才是真过期。"""
+    """市场资金：确认休市时展示最近交易日数据 ≠ 过期；数据日期落后于最近交易日才是真过期。
+
+    交易日未知（None）时两种口径都不成立：既不能说"休市展示收盘数据"，
+    也不能说"正在交易"，只能如实说明"无法判断"，状态按缓存年龄给。
+    """
     hits = [(k, v) for k, v in entries.items()
             if k.startswith("market_flow") and not _is_test_key(k)]
-    session, is_trading = _session()
+    state = _market_state()
+    session, trading_day = _session()
     if not hits:
-        if not is_trading:
+        if trading_day is False:
             return _row("市场资金", UNAVAILABLE, None, "",
                         "%s：无可用缓存（本进程还没拿到最近交易日数据）" % (session or "休市"),
                         ok=False)
+        if trading_day is None:
+            return _row("市场资金", UNAVAILABLE, None, "",
+                        "交易状态未知（%s）：无可用缓存，无法判断是否属于休市"
+                        % (state.get("calendar_code") or "日历不可用"), ok=False)
         return _row("市场资金", UNAVAILABLE, None, "", "market_flow：无缓存记录", ok=False)
 
     hits.sort(key=lambda kv: float(kv[1].get("at") or 0), reverse=True)
@@ -205,8 +230,8 @@ def _market_row(entries):
     if at:
         bits.append("缓存于 %s（%s 前）" % (_ts(at), _dur(time.time() - float(at))))
 
-    if not is_trading:
-        # 休市：不刷新是正常的，不能当成故障；但也不能把旧数据说成实时
+    if trading_day is False:
+        # 确认休市：不刷新是正常的，不能当成故障；但也不能把旧数据说成实时
         if data_date and expected and data_date == expected:
             status, why = CACHED, ""
             bits.append("%s，展示最近交易日收盘数据（不是实时行情）" % (session or "休市"))
@@ -217,6 +242,12 @@ def _market_row(entries):
         elif not data_date:
             status = STALE
             bits.append("%s，数据没有日期，无法确认是不是最近交易日的" % (session or "休市"))
+    elif trading_day is None:
+        # 未知：不能套休市口径，也不能声称正在交易
+        if why:
+            bits.append(why)
+        bits.append("交易状态未知（%s），无法确认这份数据是否属于最近交易日"
+                    % (state.get("calendar_code") or "日历不可用"))
     elif why:
         bits.append(why)
 
@@ -269,12 +300,19 @@ def _ai_row():
 def _sources_row():
     stats = data_service.source_stats() if hasattr(data_service, "source_stats") else {}
     prov = data_service.provider_stats() if hasattr(data_service, "provider_stats") else {}
-    session, is_trading = _session()
+    session, trading_day = _session()
     if not stats and not prov:
-        if not is_trading:
+        if trading_day is False:
             # 休市不抓取是设计，不是失败：既不记成功也不记失败
             return _row("外部数据源", CACHED, None, "",
                         "%s：休市未发起外部请求（不计为失败，也不冒充成功）" % (session or "休市"),
+                        ok=True)
+        if trading_day is None:
+            # 未知：不能写成"休市未发起请求"，也不能当成"正在交易却没请求"
+            return _row("外部数据源", CACHED, None, "",
+                        "交易状态未知（%s）：本进程尚未调用外部数据源"
+                        "（不计为失败，也不冒充成功）"
+                        % (_market_state().get("calendar_code") or "日历不可用"),
                         ok=True)
         return _row("外部数据源", UNAVAILABLE, None, "",
                     "本进程尚未调用外部数据源（重启后计数清零）", ok=False)
@@ -350,15 +388,41 @@ def snapshot():
             _dur(time.time() - oldest) if oldest else "无"),
         ok=bool(real_entries)))
 
+    try:
+        cache_state = data_service.cache_readonly_state()
+    except Exception:
+        cache_state = {"enabled": False, "reason": "", "detail": "", "backup": ""}
+    try:
+        cache_writes = data_service.cache_write_stats()
+    except Exception:
+        cache_writes = {}
+
     bad = sum(1 for r in rows if not r["ok"])
-    session, is_trading = _session()
+    state = _market_state()
+    session = str(state.get("status") or "")
+    trading_day = state.get("trading_day")
+    lt = _last_trading_day()
+    lt_code = "ok" if lt else (_last_trading_day_info().get("code") or "calendar_unavailable")
     return {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "market": {
             "status": session,
-            "is_trading": is_trading,
-            "last_trading_day": _fmt_date8(_last_trading_day()),
-            "closed": (not is_trading) and bool(session),
+            "session": state.get("session") or "unknown",
+            # 三态：True 确认交易日 / False 确认休市 / None 无法确认（JSON null）
+            "is_trading": trading_day,
+            "closed": (trading_day is False) and bool(session),
+            # 是否允许按 TTL 刷新；与 is_trading 独立，未知时为 True
+            "refreshable": bool(state.get("refreshable")),
+            "calendar_code": state.get("calendar_code") or "",
+            "last_trading_day": _fmt_date8(lt) if lt else None,
+            "last_trading_day_code": lt_code,
+        },
+        "cache": {
+            "readonly": bool(cache_state.get("enabled")),
+            "readonly_reason": cache_state.get("reason") or "",
+            "readonly_detail": cache_state.get("detail") or "",
+            "corrupt_backup": cache_state.get("backup") or "",
+            "writes": cache_writes,
         },
         "rows": rows,
         "summary": {"total": len(rows), "abnormal": bad,
