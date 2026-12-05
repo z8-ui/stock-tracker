@@ -1,0 +1,224 @@
+name: CI
+
+# 质量门禁：PR 进 main 与 main 的每次推送都跑。
+# 全部离线（不访问真实行情/公告上游），只读 contents，不用任何密钥、不接受外部输入。
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "18"
+
+jobs:
+  python:
+    name: python (unittest / compileall / static audit)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Versions
+        run: |
+          python --version
+          python -c "import flask, requests; print('flask', flask.__version__, '| requests', requests.__version__)"
+
+      - name: S5-A C1-C29 (market calendar / tri-state)
+        run: |
+          set -o pipefail
+          python -m unittest tests.test_s5a_market_calendar -v 2>&1 | tee /tmp/s5a.log
+
+      - name: Market calendar + industry status
+        run: |
+          set -o pipefail
+          python -m unittest tests.test_market_calendar tests.test_s3_5b_industry_status -v 2>&1 | tee /tmp/calendar.log
+
+      - name: S1/S2/S3 key regression
+        run: |
+          set -o pipefail
+          python -m unittest \
+            tests.test_s3_7b_s2_market_flow \
+            tests.test_s3_7b_s2_r2 \
+            tests.test_s3_7b_s2_r3 \
+            tests.test_s3_7b_s1_hardening \
+            tests.test_s3_7b_s1_cache_keys \
+            tests.test_cache_swr \
+            tests.test_s3_6_api_compat \
+            tests.test_s3_6_index_kline \
+            tests.test_s3_6_mock_guard \
+            tests.test_s3_6_static 2>&1 | tee /tmp/regression.log
+
+      - name: Full offline unit test suite
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests -q 2>&1 | tee /tmp/full.log
+
+      - name: Network integration tests (must stay skipped, reported separately)
+        run: |
+          set -o pipefail
+          python -m unittest tests.test_policy_live_network -v 2>&1 | tee /tmp/network.log
+          if grep -q "^OK (skipped=" /tmp/network.log; then
+            echo "network integration: NOT RUN (opt-in only, RUN_NETWORK_TESTS unset)"
+          else
+            echo "network integration: unexpectedly executed in CI" >&2
+            exit 1
+          fi
+
+      - name: compileall
+        run: python -m compileall -q . -x '(^|/)(\.git|__pycache__|dist)/'
+
+      - name: Static AST audit (S3-6 mock guard)
+        run: python scripts/audit_s3_6_static.py
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Python"
+            echo '```'
+            awk '/^Ran |^OK|^FAILED|^ERROR:|^FAIL:/' /tmp/full.log
+            echo '```'
+            echo "- S5-A: $(awk '/^Ran /' /tmp/s5a.log | tail -1)"
+            echo "- calendar+industry: $(awk '/^Ran /' /tmp/calendar.log | tail -1)"
+            echo "- regression: $(awk '/^Ran /' /tmp/regression.log | tail -1)"
+            echo "- network integration: not run (opt-in via RUN_NETWORK_TESTS=1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  node:
+    name: node (8 frontend suites)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Run 8 front-end suites
+        run: |
+          set -euo pipefail
+          total_pass=0
+          total_fail=0
+          suites=0
+          : > /tmp/node.log
+          for f in tests/frontend/test_*.js; do
+            rc=0
+            out=$(node "$f" 2>&1) || rc=$?
+            p=$(printf '%s\n' "$out" | grep -c "PASS" || true)
+            x=$(printf '%s\n' "$out" | grep -c "FAIL" || true)
+            total_pass=$((total_pass + p))
+            total_fail=$((total_fail + x))
+            suites=$((suites + 1))
+            printf '===== %s rc=%d PASS=%d FAIL=%d =====\n%s\n' "$(basename "$f")" "$rc" "$p" "$x" "$out" >> /tmp/node.log
+            if [ "$rc" -ne 0 ] || [ "$x" -ne 0 ]; then
+              cat /tmp/node.log
+              echo "suite failed: $f (rc=$rc, FAIL=$x)" >&2
+              exit 1
+            fi
+          done
+          echo "TOTAL suites=$suites PASS=$total_pass FAIL=$total_fail" | tee -a /tmp/node.log
+          if [ "$suites" -ne 8 ]; then
+            echo "expected 8 suites, found $suites" >&2
+            exit 1
+          fi
+          if [ "$total_pass" -lt 327 ]; then
+            echo "assertions below baseline: $total_pass < 327" >&2
+            exit 1
+          fi
+          {
+            echo "### Node"
+            echo '```'
+            echo "suites=$suites PASS=$total_pass FAIL=$total_fail (baseline 327)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  static:
+    name: static (whitespace / secrets / tracked artifacts)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve diff base
+        id: base
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ref="${GITHUB_BASE_REF:-main}"
+            git fetch --no-tags origin "+refs/heads/${ref}:refs/remotes/origin/${ref}"
+            echo "ref=origin/${ref}" >> "$GITHUB_OUTPUT"
+          else
+            before="${{ github.event.before }}"
+            case "$before" in
+              ""|0000000000000000000000000000000000000000) echo "ref=" >> "$GITHUB_OUTPUT" ;;
+              *) echo "ref=${before}" >> "$GITHUB_OUTPUT" ;;
+            esac
+          fi
+
+      - name: git diff --check
+        run: |
+          set -euo pipefail
+          base="${{ steps.base.outputs.ref }}"
+          if [ -z "$base" ]; then
+            git diff --check HEAD
+          else
+            git diff --check "$base"...HEAD
+          fi
+          echo "diff-check: clean"
+
+      - name: Forbidden tracked files (customer data / local config / artifacts)
+        run: |
+          set -euo pipefail
+          bad=$(git ls-files | grep -E "(^|/)(\.env|config_local\.py|_data_cache\.json|_data_cache\.json\.lock|ai_cache\.json|events\.db)$|^dist/|^build/|\.zip$|\.bundle$|^data/[^/]+$" || true)
+          if [ -n "$bad" ]; then
+            echo "forbidden tracked files:" >&2
+            echo "$bad" >&2
+            exit 1
+          fi
+          echo "no forbidden tracked files"
+
+      - name: Secret pattern scan (changed lines)
+        run: |
+          set -euo pipefail
+          base="${{ steps.base.outputs.ref }}"
+          if [ -z "$base" ]; then
+            diff_out=$(git show --format= --unified=0 HEAD)
+          else
+            diff_out=$(git diff "$base"...HEAD -- . ':(exclude)tests/fixtures/**')
+          fi
+          hits=$(printf '%s\n' "$diff_out" | grep -E "^\+" \
+            | grep -inE "sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}" || true)
+          if [ -n "$hits" ]; then
+            echo "possible secrets in added lines:" >&2
+            echo "$hits" >&2
+            exit 1
+          fi
+          echo "secret scan: 0 hits"

@@ -147,8 +147,15 @@ class TestPolicyApiProfile(unittest.TestCase):
         os.rmdir(self.tmpdir)
 
     def _get(self, code, name, profile, events):
+        # 路由用的是 search_with_status()，只 patch search() 会让这条用例真的去打外网：
+        # 离线环境 events 为空 → events[0] 越界；有网环境则结果随上游漂移。
+        # 这里把真正的接缝打桩，用例变成纯确定性单测（网络路径见
+        # tests/test_policy_live_network.py，默认 skip）。
         with mock.patch.object(stock_profile, "profile_for", return_value=profile), \
-                mock.patch.object(policy_live, "search", return_value=events):
+                mock.patch.object(policy_live, "search", return_value=events), \
+                mock.patch.object(policy_live, "search_with_status",
+                                  return_value=(events, "success",
+                                                {"announcements": "mocked"})):
             r = self.client.get(f"/api/policy-events?stock_code={code}&stock_name={name}&live=1")
         return r.get_json()
 
